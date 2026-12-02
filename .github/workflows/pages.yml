@@ -7,6 +7,10 @@ on:
         description: 重新核对官网最近 20 期公告
         type: boolean
         default: false
+      from_ledger:
+        description: 只发布由手机核验并提交的档案，不在云端重新抓取
+        type: boolean
+        default: false
   schedule:
     # 20:17 Beijing: check official recent history before the live draw window.
     - cron: '17 12 * * *'
@@ -46,11 +50,14 @@ jobs:
         id: build
         env:
           RECHECK: ${{ github.event_name == 'workflow_dispatch' && inputs.recheck || github.event_name == 'schedule' && github.event.schedule == '17 12 * * *' }}
+          FROM_LEDGER: ${{ github.event_name == 'workflow_dispatch' && inputs.from_ledger }}
           KL8_CLOSED: ${{ vars.KL8_CLOSED }}
           PYTHONDONTWRITEBYTECODE: '1'
         shell: bash
         run: |
-          if [[ "$RECHECK" == 'true' ]]; then
+          if [[ "$FROM_LEDGER" == 'true' ]]; then
+            python3 -B tom.py --from-ledger
+          elif [[ "$RECHECK" == 'true' ]]; then
             python3 -B tom.py --persist --recheck
           else
             python3 -B tom.py --persist

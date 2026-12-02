@@ -400,26 +400,59 @@ def build(out, series, locks, events, sync, detail, stats, choices, clock, spans
     return revision
 
 
+def ledger_receipt(ledger, series, clock):
+    path = ledger/'receipt.json'
+    if not path.is_file():
+        return None
+    receipt = json.loads(path.read_text(encoding='utf-8'))
+    last = series[-1]
+    checked = datetime.fromisoformat(receipt['time'])
+    if checked.tzinfo is None or checked > clock or receipt['kind'] not in ('ok', 'partial', 'pending'):
+        raise ValueError('无效的设备核验回执')
+    if receipt['latest'] != last['issue'] or receipt['draw_sha256'] != sha(text(last).encode()):
+        return None  # A newer archive superseded the device receipt.
+    return {'kind': 'device', 'time': receipt['time'], 'latest': last['issue'],
+            'verified_kind': receipt['kind'], 'note': '由已授权设备核验福彩官网'}
+
+
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--offline', action='store_true')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--offline', action='store_true')
+    mode.add_argument('--from-ledger', action='store_true', help='Publish the snapshot verified by the phone without fetching again')
+    parser.add_argument('--record-sync', action='store_true', help='Save the verification receipt for --from-ledger (requires --persist)')
     parser.add_argument('--recheck', action='store_true', help='Recheck current official index, not the entire historical snapshot')
     parser.add_argument('--persist', action='store_true', help='Write official increments, settlements and eligible new locks')
     parser.add_argument('--no-lock', action='store_true')
     parser.add_argument('--output', type=Path, default=ROOT/'_site')
     a = parser.parse_args()
+    if a.record_sync and (not a.persist or a.offline or a.from_ledger):
+        parser.error('--record-sync requires an online --persist run')
+    if a.from_ledger and (a.persist or a.recheck):
+        parser.error('--from-ledger publishes existing records only')
     ledger = ROOT/'store'
     rows, locks = restore(ROOT/'data'/'official_seed.json.gz', ledger)
     previous = rows
     spans = closed_dates()
-    if a.offline:
+    if a.from_ledger:
+        sync = ledger_receipt(ledger, audit(rows), now())
+        if not sync:
+            parser.error('没有与最新开奖匹配的设备核验回执')
+    elif a.offline:
         sync = {'kind':'offline', 'time':None, 'note':'随包档案 · 未检查官网'}
     else:
         try:
             rows, sync = online(rows, now(), a.recheck)
         except (OSError, ValueError, HTTPException) as e:
             print(f'Official sync failed: {e}', flush=True)
-            sync = {'kind':'error', 'time':stamp(now()), 'note':'官网核验未完成，保留上次档案'}
+            if a.record_sync:
+                raise SystemExit(1) from None
+            checked = now()
+            receipt = ledger_receipt(ledger, audit(rows), checked)
+            sync = ({**receipt, 'kind': 'error_device', 'attempted_at': stamp(checked),
+                     'note': '云端官网核验失败，保留设备核验档案'} if receipt else
+                    {'kind':'error', 'time':None, 'attempted_at':stamp(checked),
+                     'note':'官网核验未完成，保留上次档案'})
     series = audit(rows)
     selector, detail, stats, choices = replay(series)
     clock = now()
@@ -440,6 +473,8 @@ def main():
                     f.write(text(created))
                 locks[created['issue']] = created
     events = settle(locks, rows, ledger, save, clock)
+    if save and a.record_sync:
+        atomic(ledger/'receipt.json', {**sync, 'draw_sha256': sha(text(series[-1]).encode())})
     rev = build(a.output, series, locks, events, sync, detail, stats, choices, clock, spans, selector.predict(series[-1]['issue'])[0])
     if os.environ.get('GITHUB_OUTPUT'):
         with Path(os.environ['GITHUB_OUTPUT']).open('a', encoding='utf-8') as f:

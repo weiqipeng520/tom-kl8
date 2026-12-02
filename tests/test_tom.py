@@ -92,6 +92,23 @@ class TomTests(unittest.TestCase):
             self.assertEqual(after[1]['counts'], {str(k):0 for k in KILL_SIZES})
             self.assertEqual(after[1]['lock'], record['lock'])
 
+    def test_device_receipt_matches_verified_draw_and_time(self):
+        clock = datetime.fromisoformat('2026-12-02T14:00:00+08:00')
+        row = {'issue': '2026321', 'date': '2026-12-01', 'numbers': list(range(1, 21))}
+        receipt = {'kind': 'pending', 'time': '2026-12-01T21:40:00+08:00',
+                   'latest': row['issue'], 'draw_sha256': tom.sha(tom.text(row).encode())}
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            self.assertIsNone(tom.ledger_receipt(root, [row], clock))
+            tom.atomic(root/'receipt.json', receipt)
+            result = tom.ledger_receipt(root, [row], clock)
+            self.assertEqual((result['kind'], result['verified_kind'], result['time']),
+                             ('device', 'pending', receipt['time']))
+            self.assertIsNone(tom.ledger_receipt(root, [{**row, 'numbers': list(range(2, 22))}], clock))
+            tom.atomic(root/'receipt.json', {**receipt, 'time': '2026-12-02T15:00:00+08:00'})
+            with self.assertRaises(ValueError):
+                tom.ledger_receipt(root, [row], clock)
+
     def test_current_official_archive_is_contiguous(self):
         rows, locks = tom.restore(tom.ROOT/'data/official_seed.json.gz',tom.ROOT/'store')
         series = tom.audit(rows)
