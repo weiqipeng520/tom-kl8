@@ -6,7 +6,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import tom
-from model import BALLS, KILL_SIZES, kill_sets
+from model import BALLS, KILL_SIZES, kill_sets, prediction_sets
 
 
 class TomTests(unittest.TestCase):
@@ -17,6 +17,15 @@ class TomTests(unittest.TestCase):
         for k in KILL_SIZES:
             self.assertEqual(len(groups[str(k)]), k)
             self.assertEqual(groups[str(k)], sorted(ranking[-k:]))
+        self.assertTrue(set(groups['10']) < set(groups['15']) < set(groups['20']) < set(groups['25']) < set(groups['30']))
+
+    def test_prediction_sets_are_exact_nested_prefixes(self):
+        ranking = list(range(1,81))
+        groups = prediction_sets(ranking)
+        self.assertEqual(list(groups), ['10','15','20','25','30'])
+        for k in KILL_SIZES:
+            self.assertEqual(len(groups[str(k)]), k)
+            self.assertEqual(groups[str(k)], list(range(1,k+1)))
         self.assertTrue(set(groups['10']) < set(groups['15']) < set(groups['20']) < set(groups['25']) < set(groups['30']))
 
     def test_official_article_reads_issue_date_and_kjh(self):
@@ -61,6 +70,8 @@ class TomTests(unittest.TestCase):
         first = tom.new_lock(selector, series, {}, instant, [])
         self.assertEqual(first['issue'], '2026316')
         self.assertFalse(first['late'])
+        self.assertTrue(tom.nested_groups_valid(first['predictions']))
+        self.assertEqual(len(set(first['groups']['10']) & set(first['predictions']['10'])), 0)
         self.assertIsNone(tom.new_lock(selector, series, {'2026316':first}, instant, []))
         self.assertEqual(tom.unseal(first), {k:v for k,v in first.items() if k!='sha256'})
         changed = dict(first, date='2026-11-27')
@@ -74,13 +85,16 @@ class TomTests(unittest.TestCase):
         drawn = sorted(BALLS[-10:]) + list(range(1,11))
         drawn = sorted(set(drawn))
         row = {'issue':'2026316','date':'2026-11-26','numbers':drawn}
+        predictions = {str(k): sorted(BALLS[:k]) for k in KILL_SIZES}
         with tempfile.TemporaryDirectory() as folder:
             events = tom.settle({'2026316':base},{'2026316':row},Path(folder),True,
-                                datetime.fromisoformat('2026-11-26T22:00:00+08:00'))
+                                datetime.fromisoformat('2026-11-26T22:00:00+08:00'), {'2026316':predictions})
             record = events['2026316'][0]
             self.assertEqual(record['status'],'settled')
             self.assertEqual(record['counts']['10'],10)
             self.assertEqual(len(record['overlaps']['10']),10)
+            self.assertEqual(record['prediction_counts']['10'],10)
+            self.assertEqual(len(record['prediction_overlaps']['10']),10)
             persisted = json.loads((Path(folder)/'results/2026316.json').read_text())
             self.assertEqual(persisted,events['2026316'])
             later = datetime.fromisoformat('2026-11-27T13:00:00+08:00')
@@ -91,6 +105,30 @@ class TomTests(unittest.TestCase):
             self.assertEqual(len(after), 2)
             self.assertEqual(after[1]['counts'], {str(k):0 for k in KILL_SIZES})
             self.assertEqual(after[1]['lock'], record['lock'])
+
+    def test_legacy_lock_prediction_sidecar_preserves_original_lock(self):
+        seed = tom.archive(tom.ROOT/'data/official_seed.json.gz')
+        series = tom.audit(seed)
+        selector, _, _, _ = tom.replay(series)
+        _, ranks = selector.predict('2026322')
+        rank = ranks['uniform']
+        legacy = {'issue':'2026322','date':'2026-12-02','created_at':'2026-12-02T14:44:54+08:00',
+                  'cutoff_at':'2026-12-02T21:00:00+08:00','target_by':'2026-12-02T02:30:00+08:00',
+                  'late':True,'estimated':True,'history_last':series[-1]['issue'],
+                  'history_count':len(series),'method':'uniform','version':tom.MODEL,
+                  'groups':kill_sets(rank)}
+        sealed = tom.seal(legacy)
+        before = json.loads(json.dumps(sealed))
+        with tempfile.TemporaryDirectory() as folder:
+            ledger = Path(folder)
+            (ledger/'locks').mkdir()
+            (ledger/'locks/2026322.json').write_text(tom.text(sealed), encoding='utf-8')
+            records, groups = tom.ensure_prediction_records(ledger, {'2026322':sealed}, series, True)
+            self.assertTrue(tom.nested_groups_valid(groups['2026322']))
+            self.assertEqual(records['2026322']['lock_sha256'], sealed['sha256'])
+            sidecar = json.loads((ledger/'predictions/2026322.json').read_text())
+            self.assertEqual(tom.unseal(sidecar, '预测')['groups'], groups['2026322'])
+            self.assertEqual(json.loads((ledger/'locks/2026322.json').read_text()), before)
 
     def test_device_receipt_matches_verified_draw_and_time(self):
         clock = datetime.fromisoformat('2026-12-02T14:00:00+08:00')

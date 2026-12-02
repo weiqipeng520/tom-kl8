@@ -6,10 +6,11 @@ from hashlib import sha256
 from math import comb, sqrt
 
 BALLS = tuple(range(1, 81))
-MODEL_VERSION = 'prequential-4-kill-v1'
+MODEL_VERSION = 'prequential-5-kill-and-prediction-v1'
 BASE = 'uniform'
 METHODS = (BASE, 'hot80', 'cold80', 'recent32')
 KILL_SIZES = (10, 15, 20, 25, 30)
+PREDICTION_SIZES = KILL_SIZES
 
 
 def kill_sets(ranking):
@@ -17,9 +18,19 @@ def kill_sets(ranking):
     return {str(k): sorted(ranking[-k:]) for k in KILL_SIZES}
 
 
+def prediction_sets(ranking):
+    """Nested highest-ranked candidates; these are reference groups, not guarantees."""
+    return {str(k): sorted(ranking[:k]) for k in PREDICTION_SIZES}
+
+
 def kill_hits(numbers, ranking):
     actual = set(numbers)
     return {str(k): len(actual.intersection(values)) for k, values in kill_sets(ranking).items()}
+
+
+def prediction_hits(numbers, ranking):
+    actual = set(numbers)
+    return {str(k): len(actual.intersection(values)) for k, values in prediction_sets(ranking).items()}
 # The published prize-grade codes also carry the official per-draw amounts.
 TIERS = {1:(1,), 2:(2,), 3:(2,3), 4:(2,3,4), 5:(3,4,5), 6:(3,4,5,6),
          7:(0,4,5,6,7), 8:(0,4,5,6,7,8), 9:(0,4,5,6,7,8,9), 10:(0,5,6,7,8,9,10)}

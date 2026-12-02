@@ -19,7 +19,7 @@ from urllib.parse import urljoin
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 from zoneinfo import ZoneInfo
 
-from model import BALLS, Engine, METHODS, KILL_SIZES, kill_sets
+from model import BALLS, Engine, METHODS, KILL_SIZES, kill_sets, prediction_sets
 
 ROOT = Path(__file__).resolve().parent
 TZ = ZoneInfo('Asia/Shanghai')
@@ -277,21 +277,31 @@ def replay(series):
     detail, choices = [], Counter()
     stats = {name: {m: {str(k): Counter() for k in KILL_SIZES} for m in (*METHODS, 'selected')}
              for name in ('all', 'recent', 'since2025')}
+    prediction_stats = {name: {m: {str(k): Counter() for k in KILL_SIZES} for m in (*METHODS, 'selected')}
+                        for name in ('all', 'recent', 'since2025')}
     for idx, row in enumerate(series):
         method, ranks = selector.predict(row['issue'])
         metric = selector.observe(ranks, row['numbers'])
+        predicted = {m: counts(prediction_sets(rank), row['numbers']) for m, rank in ranks.items()}
         metric['selected'] = metric[method]
+        predicted['selected'] = predicted[method]
         choices[method] += 1
-        detail.append({'issue': row['issue'], 'method': method, 'counts': metric['selected'], 'uniform': metric['uniform']})
+        detail.append({'issue': row['issue'], 'method': method, 'counts': metric['selected'],
+                       'uniform': metric['uniform'], 'prediction_counts': predicted['selected']})
         windows = ['all'] + (['recent'] if idx >= len(series)-365 else []) + (['since2025'] if row['date'] >= HOLDOUT else [])
         for window in windows:
-            for m, group in metric.items():
+            for method_name, group in metric.items():
                 for k, value in group.items():
-                    stats[window][m][k][value] += 1
+                    stats[window][method_name][k][value] += 1
+            for method_name, group in predicted.items():
+                for k, value in group.items():
+                    prediction_stats[window][method_name][k][value] += 1
     def summary(hist):
         n = sum(hist.values())
         return {'n': n, 'mean': sum(h*c for h,c in hist.items())/n if n else None, 'zero': hist[0], 'hist': dict(hist)}
     report = {w: {m: {k: summary(h) for k,h in groups.items()} for m,groups in v.items()} for w,v in stats.items()}
+    report['predictions'] = {w: {m: {k: summary(h) for k,h in groups.items()} for m,groups in v.items()}
+                             for w,v in prediction_stats.items()}
     return selector, detail, report, dict(choices)
 
 
@@ -299,11 +309,76 @@ def seal(body):
     return {**body, 'sha256': sha(text(body).encode())}
 
 
-def unseal(record):
+def unseal(record, label='锁号'):
     body = {k: v for k,v in record.items() if k != 'sha256'}
     if seal(body) != record:
-        raise ValueError('锁号摘要校验失败')
+        raise ValueError(f'{label}摘要校验失败')
     return body
+
+
+def nested_groups_valid(groups):
+    return (isinstance(groups, dict) and set(groups) == set(map(str, KILL_SIZES)) and
+            all(isinstance(groups[str(k)], list) and len(groups[str(k)]) == k and
+                len(set(groups[str(k)])) == k and set(groups[str(k)]).issubset(BALLS)
+                for k in KILL_SIZES) and
+            all(set(groups[str(k)]).issubset(groups[str(j)])
+                for k, j in zip(KILL_SIZES, KILL_SIZES[1:])))
+
+
+def load_prediction_records(ledger, locks):
+    records = {}
+    directory = ledger/'predictions'
+    if not directory.is_dir():
+        return records
+    for path in sorted(directory.glob('*.json')):
+        record = json.loads(path.read_text(encoding='utf-8'))
+        body = unseal(record, '预测')
+        issue = body.get('issue')
+        lock = locks.get(issue, {})
+        if (path.stem != issue or issue not in locks or
+                body.get('date') != lock.get('date') or
+                body.get('lock_sha256') != lock.get('sha256') or
+                body.get('history_last') != lock.get('history_last') or
+                body.get('history_count') != lock.get('history_count') or
+                not nested_groups_valid(body.get('groups'))):
+            raise ValueError(f'预测档案与锁号不匹配：{path.name}')
+        records[issue] = body
+    return records
+
+
+def ranking_at_lock(lock, series):
+    boundary = lock.get('history_last')
+    prior = [row for row in series if row['issue'] <= boundary]
+    if not prior or prior[-1]['issue'] != boundary or len(prior) != lock.get('history_count'):
+        raise ValueError(f'预测组缺少锁号时的历史依据：{lock["issue"]}')
+    selector, _, _, _ = replay(prior)
+    ranks = selector.predict(lock['issue'])[1]
+    method = lock.get('method', 'uniform')
+    return ranks.get(method, ranks['uniform'])
+
+
+def prediction_groups_for_lock(lock, series, records=None):
+    issue = lock['issue']
+    if records and issue in records:
+        return records[issue]['groups']
+    if nested_groups_valid(lock.get('predictions')):
+        return lock['predictions']
+    return prediction_sets(ranking_at_lock(lock, series))
+
+
+def ensure_prediction_records(ledger, locks, series, save):
+    records = load_prediction_records(ledger, locks)
+    groups = {}
+    for issue, lock in sorted(locks.items()):
+        groups[issue] = prediction_groups_for_lock(lock, series, records)
+        if save and 'predictions' not in lock and issue not in records:
+            body = {'issue': issue, 'date': lock['date'], 'lock_sha256': lock['sha256'],
+                    'method': lock.get('method', 'uniform'), 'history_last': lock['history_last'],
+                    'history_count': lock['history_count'], 'source': 'reconstructed-from-locked-ranking',
+                    'groups': groups[issue]}
+            atomic(ledger/'predictions'/f'{issue}.json', seal(body))
+            records[issue] = body
+    return records, groups
 
 
 def new_lock(selector, series, locks, clock, spans):
@@ -321,11 +396,13 @@ def new_lock(selector, series, locks, clock, spans):
     return seal({'issue': issue, 'date': day, 'created_at': stamp(clock), 'cutoff_at': cutoff,
                  'target_by': deadline, 'late': clock >= datetime.fromisoformat(deadline), 'estimated': True,
                  'history_last': last['issue'], 'history_count': len(series), 'method': method,
-                 'version': MODEL, 'groups': kill_sets(ranks[method])})
+                 'version': MODEL, 'groups': kill_sets(ranks[method]),
+                 'predictions': prediction_sets(ranks[method])})
 
 
-def settle(locks, rows, ledger, save, clock):
+def settle(locks, rows, ledger, save, clock, prediction_groups=None):
     batches = {}
+    prediction_groups = prediction_groups or {}
     for issue, lock in sorted(locks.items()):
         row = rows.get(issue)
         path = ledger/'results'/f'{issue}.json'
@@ -334,14 +411,31 @@ def settle(locks, rows, ledger, save, clock):
             raise ValueError('结算与原锁号不匹配')
         if row:
             revision = sha(text([row['date'], row['numbers']]).encode())
+            valid = (lock['date'] == row['date'] and datetime.fromisoformat(lock['created_at']) <
+                     datetime.combine(date.fromisoformat(row['date']), CUT, TZ))
+            actual = set(row['numbers'])
             if not events or events[-1]['draw_revision'] != revision:
-                valid = (lock['date'] == row['date'] and datetime.fromisoformat(lock['created_at']) <
-                         datetime.combine(date.fromisoformat(row['date']), CUT, TZ))
-                actual = set(row['numbers'])
                 hits = {k: sorted(actual.intersection(v)) for k,v in lock['groups'].items()} if valid else {}
+                forecast = {k: sorted(actual.intersection(v))
+                            for k,v in prediction_groups.get(issue, {}).items()} if valid else {}
                 events.append({'issue': issue, 'date': row['date'], 'lock': lock['sha256'], 'draw_revision': revision,
                                'settled_at': stamp(clock), 'status': 'settled' if valid else 'date_mismatch',
-                               'overlaps': hits, 'counts': {k:len(v) for k,v in hits.items()}})
+                               'overlaps': hits, 'counts': {k:len(v) for k,v in hits.items()},
+                               'prediction_overlaps': forecast,
+                               'prediction_counts': {k:len(v) for k,v in forecast.items()}})
+                if save:
+                    atomic(path, events)
+            elif save and events and 'prediction_counts' not in events[-1] and valid:
+                # Preserve an existing settlement and append only the missing prediction-group check.
+                forecast = {k: sorted(actual.intersection(v))
+                            for k,v in prediction_groups.get(issue, {}).items()}
+                events.append({'issue': issue, 'date': row['date'], 'lock': lock['sha256'],
+                               'draw_revision': revision, 'settled_at': stamp(clock), 'status': 'settled',
+                               'overlaps': events[-1].get('overlaps', {}),
+                               'counts': events[-1].get('counts', {}),
+                               'prediction_overlaps': forecast,
+                               'prediction_counts': {k:len(v) for k,v in forecast.items()},
+                               'note': '追加预测分组核对；既有杀号结算与号码保持不变'})
                 if save:
                     atomic(path, events)
         if events:
@@ -362,10 +456,10 @@ def restore(seed, ledger):
         record = json.loads(p.read_text(encoding='utf-8'))
         body = unseal(record)
         groups = body['groups']
-        if (body['issue'] != p.stem or body['date'] in lock_days or set(groups) != set(map(str, KILL_SIZES))
-            or any(len(groups[str(k)]) != k or len(set(groups[str(k)])) != k
-                   or not set(groups[str(k)]).issubset(BALLS) for k in KILL_SIZES)
-            or any(not set(groups[str(k)]).issubset(groups[str(j)]) for k,j in zip(KILL_SIZES,KILL_SIZES[1:]))):
+        predictions = body.get('predictions')
+        valid_groups = nested_groups_valid(groups)
+        valid_predictions = predictions is None or nested_groups_valid(predictions)
+        if (body['issue'] != p.stem or body['date'] in lock_days or not valid_groups or not valid_predictions):
             raise ValueError('锁号内容与期号或档位不符')
         lock_days.add(body['date'])
         locks[p.stem] = record
@@ -373,30 +467,34 @@ def restore(seed, ledger):
     return rows, locks
 
 
-def build(out, series, locks, events, sync, detail, stats, choices, clock, spans, selector_method):
+def build(out, series, locks, prediction_records, prediction_groups, events, sync, detail, stats, choices, clock, spans, selector_method):
     out.mkdir(parents=True, exist_ok=True)
     for asset in ('index.html', 'style.css', 'app.js'):
         shutil.copyfile(ROOT/'site'/asset, out/asset)
     (out/'.nojekyll').touch()
-    revision = sha(text([series, locks, events, detail]).encode())[:20]
+    revision = sha(text([series, locks, prediction_records, prediction_groups, events, detail]).encode())[:20]
     index = {x['issue']: x for x in series}
     pending = next((l for i,l in reversed(sorted(locks.items())) if i not in index and l['date'] >= clock.date().isoformat()), None)
+    pending_predictions = prediction_groups.get(pending['issue']) if pending else None
     data = out/'data'
     archive_data = [{'draw':r,'test':b} for r,b in zip(reversed(series), reversed(detail))]
     atomic(data/f'history-{revision}.json', archive_data)
-    live = [{'lock':l,'draw':index.get(i),'events':events.get(i,[])} for i,l in reversed(sorted(locks.items()))]
+    live = [{'lock':l,'draw':index.get(i),'events':events.get(i,[]),
+             'prediction_groups':prediction_groups.get(i)} for i,l in reversed(sorted(locks.items()))]
     atomic(data/'state.json', {'built_at': stamp(clock), 'source': SOURCE, 'latest': series[-1], 'first': series[0],
-                              'total': len(series), 'pending': pending, 'live': live, 'sync': sync, 'stats': stats,
+                              'total': len(series), 'pending': pending, 'pending_predictions': pending_predictions, 'live': live, 'sync': sync, 'stats': stats,
                               'choices': choices, 'revision': revision, 'history': f'history-{revision}.json',
                               'baseline': {str(k): {'mean': k/4, 'zero': chance_zero(k)} for k in KILL_SIZES},
                               'closed_today': any(a <= clock.date() < b for a,b in spans), 'model': MODEL,
                               'next_method': selector_method})
     with (out/'history.csv').open('w', encoding='utf-8-sig', newline='') as f:
         w = csv.writer(f)
-        w.writerow(['issue','date','numbers','official_url','backtest_model',*(f'excluded_drawn_{k}' for k in KILL_SIZES)])
+        w.writerow(['issue','date','numbers','official_url','backtest_model',
+                    *(f'kill_drawn_{k}' for k in KILL_SIZES), *(f'prediction_hits_{k}' for k in KILL_SIZES)])
         for r,b in zip(series,detail):
             w.writerow([r['issue'],r['date'],' '.join(f'{n:02}' for n in r['numbers']),r['url'],b['method'],
-                        *(b['counts'][str(k)] for k in KILL_SIZES)])
+                        *(b['counts'][str(k)] for k in KILL_SIZES),
+                         *(b['prediction_counts'][str(k)] for k in KILL_SIZES)])
     return revision
 
 
@@ -472,10 +570,12 @@ def main():
                 with path.open('x', encoding='utf-8') as f:
                     f.write(text(created))
                 locks[created['issue']] = created
-    events = settle(locks, rows, ledger, save, clock)
+    prediction_records, prediction_groups = ensure_prediction_records(ledger, locks, series, save)
+    events = settle(locks, rows, ledger, save, clock, prediction_groups)
     if save and a.record_sync:
         atomic(ledger/'receipt.json', {**sync, 'draw_sha256': sha(text(series[-1]).encode())})
-    rev = build(a.output, series, locks, events, sync, detail, stats, choices, clock, spans, selector.predict(series[-1]['issue'])[0])
+    rev = build(a.output, series, locks, prediction_records, prediction_groups, events, sync,
+                detail, stats, choices, clock, spans, selector.predict(series[-1]['issue'])[0])
     if os.environ.get('GITHUB_OUTPUT'):
         with Path(os.environ['GITHUB_OUTPUT']).open('a', encoding='utf-8') as f:
             print('new_cutoff=' + (created['cutoff_at'] if created else ''), file=f)
