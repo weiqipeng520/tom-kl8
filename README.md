@@ -1,0 +1,69 @@
+# Tom杀号系统
+
+福彩快乐8历史开奖、10／15／20／25／30 码排除参考、逐期锁号和开奖后核对。网页部署在 GitHub Pages，数据由 GitHub Actions 更新，手机无需一直开机。
+
+## 仅用手机发布
+
+1. 下载并保存 `tom-kl8-source.zip` 到手机的 `Download/DSH-Go`。在手机的 DSH Ubuntu 终端运行下面这组命令，把包解压到独立目录：
+
+   ```sh
+   mkdir -p ~/tom-kl8-publish
+   cd ~/tom-kl8-publish
+   python3 -m zipfile -e /sdcard/Download/DSH-Go/tom-kl8-source.zip .
+   cd tom-kl8
+   ```
+
+2. 在同一终端登录 GitHub：
+
+   ```sh
+   gh auth login --hostname github.com --git-protocol https --web
+   gh auth setup-git
+   ```
+
+   如果手机不能自动打开网页，照终端提示手动打开 GitHub 设备授权链接并输入终端显示的临时代码。登录和授权在 GitHub 页面完成，不要把代码、口令或令牌发到聊天。若使用的已登录凭据不能推送工作流文件，可运行 `gh auth refresh --hostname github.com --scopes workflow`，然后在 GitHub 授权。
+
+3. 从刚解压的目录初始化并发布。把示例提交人姓名和邮箱换成自己的（可用 GitHub Settings → Emails 提供的 `noreply` 邮箱）。`gh repo create` 会新建名为 `tom-kl8` 的公开仓库，无需事先建同名仓库；若名称被占用，换个名字。
+
+   ```sh
+   git init -b main
+   git config user.name "Tom"
+   git config user.email "YOUR_GITHUB_NOREPLY_EMAIL"
+   git add .
+   git commit -m "Add Tom KL8 site"
+   gh repo create tom-kl8 --public --source=. --remote=origin --push
+   gh repo view --web
+   ```
+
+4. 在仓库网页进入 **Settings → Pages → Build and deployment → Source → GitHub Actions**；手机网页没有显示 Settings 时，打开浏览器的「桌面版网站」。再进入 **Actions → Tom杀号系统 · 官网同步与网页发布 → Run workflow**，选 `main`。如果 GitHub 提示需启用 Actions，按页面提示开启。
+5. 等 `build` 和 `publish` 成功，从 **Settings → Pages** 打开站点，通常是 `https://你的用户名.github.io/tom-kl8/`。若第一次没有出号，先看当前时间和官网同步状态；错过锁号截止不补造。源码、开奖数据和锁号档案都会公开。不需要个人服务器、彩票账号或仓库 Secrets。
+
+## 数据和时间
+
+- 已收录 **2,142 期**：从 [2020001（2020-10-28）](https://www.cwl.gov.cn/c/2020/10/28/476288.shtml) 到 [2026321（2026-12-01）](https://www.cwl.gov.cn/html5/c/2026/12/01/674971.shtml)。前 2,136 期来自已有中国福彩网快照，校验摘要、日期顺序、期号连续性和每期 20 个不重复号码；最近 6 期从官网公告重新采集。没有声称重新逐页抓取其余 2,136 期。页面可查历史分页并导出全部 CSV。
+- 定时任务计划在北京时间 **21:32、21:37、21:42** 同步，**21:50、22:05、22:35** 补查；已打开的网页在 21:32–21:45 每 30 秒查一次已发布数据。后端读取 [官网首页](https://www.cwl.gov.cn/html5/) 和 [静态索引](https://www.cwl.gov.cn/ygkj/kl8/wqkj/list.shtml)，按公告期号、日期和开奖号核验后才保存。20:17 复查最近最多 20 期，其他时段低频补查。
+- 福彩列出的直播时间是北京时间 21:30，次日 **01:32** 计划锁号，**02:15** 补跑，目标是 **02:30** 前生成。GitHub 排队、官网更新、CDN 缓存或网络异常可能延时；不是实时推送，也没有 4–5 小时硬保证。延后生成会标注；到预计开奖日 21:00 前仍没有合格记录则不补发。估算期号和日期不等于官网提前确认，最终按实发公告核对；不一致不计入实盘。
+- 未来官方休市公告发布后，按公告配置休市区间；休市期间不生成，恢复开奖日按同一凌晨时段尝试锁号。在 **Settings → Secrets and variables → Actions → Variables** 设置 `KL8_CLOSED`，用 `YYYY-MM-DD:YYYY-MM-DD` 表示区间（首日含、末日不含，多段用逗号分隔）。官网数据缺期时不跳过缺口；若停机过久且超出静态索引覆盖，需要从官方公告补齐档案。公开仓库长期不活跃，GitHub 可能停用定时任务。
+
+## 回测和锁号
+
+公平开奖下，单个号码开出的概率都是 25%。排除 `k` 个号码，平均有 `k/4` 个实际开出，零命中的概率为 `C(60,k)/C(80,k)`。这是数学基线，不是模型承诺。
+
+按首期到最新一期逐期回放，每期只用此前开奖训练。以五档排中数的平均值比较公平散列排序、80 期偏热／偏冷及 32 期指数加权。最多用最近 365 个已评分样本；至少满 180 个样本且候选平均少排中超过 0.10 个并超过配对差值的 3 倍标准误才允许切换。这是预设筛选规则，不是获胜概率或统计显著性保证。新数据自动更新训练和评分，不保证准确率上涨。
+
+本次 2,142 期回放全部采用公平基线，没有候选达到门槛。10／15／20／25／30 码平均排中 **2.56／3.81／5.05／6.35／7.56** 个。历史回放不冒充当年实盘。五档共用排序且彼此嵌套，页面把排除号码实际开出称为「排中」，这个数越低越好。
+
+锁号文件以期号保存到 `store/locks/`，正常流程只创建，不修改已有锁；仓库写入成功后才部署。当期开奖号码公布后保存各档交集和数量，更正以新结算版本追加。摘要用来核对存档，不是第三方时间戳；仓库管理员仍可手工改写历史，因此请保留正常 Git 提交历史，勿删除 `store/` 或强制推送。若分支保护拦截机器人写入，工作流会中止，不会先展示未存档的号码。
+
+## 本机运行与回滚
+
+需要 Python 3.10+ 和时区数据库，无第三方 Python 依赖：
+
+```sh
+python3 -B -m unittest discover -s tests -v
+python3 -B tom.py --offline
+python3 -m http.server 8080 --directory _site --bind 127.0.0.1
+```
+
+在浏览器打开 `http://127.0.0.1:8080/`。`python3 -B tom.py --persist` 可联网并写入本地档案，`--no-lock` 可只同步结算。`--recheck` 复核索引覆盖的最近公告，不等于全量重抓。源码包没有预填任何实盘锁号。暂停更新可在 GitHub Actions 停用工作流；需要回滚网页代码时，用新提交还原页面代码并重新运行，不回退锁号和开奖档案。
+
+[GitHub Pages 发布说明](https://docs.github.com/en/pages/getting-started-with-github-pages/creating-a-github-pages-site) · [GitHub Actions 定时任务](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule)

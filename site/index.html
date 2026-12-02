@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="theme-color" content="#090f18">
+  <meta name="description" content="Tom杀号系统 · 福彩快乐8历史数据与固定锁号记录">
+  <title>Tom杀号系统</title>
+  <link rel="stylesheet" href="./style.css">
+  <script src="./app.js" defer></script>
+</head>
+<body>
+  <header class="topbar"><a href="./" class="brand"><span class="brand-icon">T<span>8</span></span><span><b>Tom杀号系统</b><small>KL8 · DRAW INTELLIGENCE</small></span></a><div class="live"><i></i><span id="live">正在加载</span><button id="refresh" aria-label="刷新开奖数据" title="立即刷新">↻</button></div></header>
+  <main>
+    <section class="hero">
+      <div class="hero-copy"><div class="eyebrow"><span class="spark"></span> 号码档案 / 实时追踪</div><h1>快乐 8<span> / </span>当期排除参考</h1><p>固定锁号 · 历史回测 · 逐期核对</p></div>
+      <div class="hero-side"><span>官方数据更新</span><strong id="updated">—</strong><a href="https://www.cwl.gov.cn/html5/ygkj/wqkjgg/kl8/" target="_blank" rel="noreferrer">中国福彩网 ↗</a></div>
+    </section>
+    <section class="metrics" aria-label="数据概览"><div class="metric"><span>最新期号</span><b id="latest-issue">—</b><small id="latest-date">—</small></div><div class="metric"><span>历史开奖</span><b id="total">—</b><small>首期 2020001</small></div><div class="metric"><span>杀号记录</span><b id="lock-count">—</b><small>号码固定存档</small></div><div class="metric"><span>当前方案</span><b id="model-name">—</b><small id="model-note">—</small></div></section>
+
+    <section class="panel prediction" id="prediction"><div class="section-head"><div><span class="index">01 / LOCKED PICKS</span><h2>本期杀号</h2></div><span class="lock-label"><span>▣</span> <span id="lock-status">等待锁号</span></span></div><div id="no-pick" class="empty">开奖后约 4 小时检查官网并锁定下一期号码。锁定后不会因刷新而改变。</div><div id="pick" hidden><div class="pick-meta"><b id="pick-issue">下一期</b><span id="pick-time"></span></div><div class="pick-tabs" id="pick-tabs" role="tablist" aria-label="选择杀号数量"></div><div id="kill-balls" class="balls kill-balls"></div><div class="pick-footer"><span id="set-caption"></span><button id="copy-pick" type="button">复制号码</button></div><p class="lock-proof">本期五档共用锁号时的固定排序；档位间为包含关系。开奖结果录入后，这组数字不再重算。</p></div></section>
+
+    <section class="panel results-panel"><div class="section-head"><div><span class="index">02 / OFFICIAL DRAW</span><h2>最新开奖结果</h2></div><span class="source-tag">福彩官网</span></div><div id="result-meta" class="result-meta">—</div><div id="draw-balls" class="balls draw-balls"></div><a id="draw-link" class="source-link" target="_blank" rel="noreferrer">打开本期公告 ↗</a></section>
+
+    <section class="panel"><div class="section-head"><div><span class="index">03 / WALK-FORWARD</span><h2>历史杀号表现</h2></div><span class="quiet">每期只使用当期以前的数据</span></div><p class="explain">「命中」是被排除号码实际开出的个数；「零命中」表示这一组排除号码当期一个也没开。历史结果不是未来保证。</p><div id="stats" class="stats-grid"></div><div class="baseline" id="baseline"></div><p id="validation" class="validation"></p></section>
+
+    <section class="panel"><div class="section-head"><div><span class="index">04 / FROZEN LOG</span><h2>逐期锁号记录</h2></div><label class="search">期号<input id="search" inputmode="numeric" maxlength="7" placeholder="筛选"></label></div><div id="log" class="log-list"></div><div class="pager"><button id="prev" type="button">上一页</button><span id="page"></span><button id="next" type="button">下一页</button></div></section>
+
+    <section class="panel history-panel"><div class="section-head"><div><span class="index">05 / ARCHIVE</span><h2>历史开奖</h2></div><a class="download" href="./history.csv">下载 CSV ↓</a></div><div class="history-wrap"><table><thead><tr><th>期号</th><th>日期</th><th>开奖号码</th><th>回测杀号命中</th></tr></thead><tbody id="history"></tbody></table></div><div class="pager"><button id="history-prev" type="button">上一页</button><span id="history-page" class="quiet"></span><button id="history-next" type="button">下一页</button></div></section>
+
+    <section class="notice"><div class="notice-icon">i</div><div><b>统计边界</b><p>快乐 8 每期从 1–80 中开出 20 个号码。公平随机条件下，每个号码单期被开出的概率都是 25%。因此排除 k 个号码，平均会排中 k/4 个；历史冷热不能证明下一期中奖概率改变。系统逐期比较公平基线与历史频率排序，只有历史表现通过固定门槛才切换策略。</p><p>本页用于历史统计，不代表能准确预测随机开奖，不提供购彩或收益保证。数据来源：中国福利彩票发行管理中心。</p></div></section>
+  </main>
+  <footer><span>TOM · KL8</span><span>静态站点 · 固定锁号记录不随刷新改动</span></footer><div id="toast" role="status" aria-live="polite"></div>
+</body>
+</html>

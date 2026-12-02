@@ -1,0 +1,106 @@
+import json
+import tempfile
+import unittest
+from datetime import date, datetime
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import tom
+from model import BALLS, KILL_SIZES, kill_sets
+
+
+class TomTests(unittest.TestCase):
+    def test_kill_sets_are_exact_nested_suffixes(self):
+        ranking = list(BALLS)
+        groups = kill_sets(ranking)
+        self.assertEqual(list(groups), ['10', '15', '20', '25', '30'])
+        for k in KILL_SIZES:
+            self.assertEqual(len(groups[str(k)]), k)
+            self.assertEqual(groups[str(k)], sorted(ranking[-k:]))
+        self.assertTrue(set(groups['10']) < set(groups['15']) < set(groups['20']) < set(groups['25']) < set(groups['30']))
+
+    def test_official_article_reads_issue_date_and_kjh(self):
+        html = '''<html><head><title>中国福利彩票“快乐8”第2026322期开奖公告</title></head>
+        <body>开奖日期：2026-12-02 <script>var kjh = '01,02,03,04,05,06,07,08,09,10,11,12,13,14,15,16,17,18,19,20'.split(',')</script></body></html>'''
+        t = datetime.fromisoformat('2026-12-02T21:40:00+08:00')
+        r = tom.parse_article(html, 'https://www.cwl.gov.cn/html5/c/2026/12/02/999999.shtml', '2026322', t)
+        self.assertEqual(r['numbers'], list(range(1,21)))
+        self.assertEqual(r['date'], '2026-12-02')
+        self.assertEqual(r['issue'], '2026322')
+
+    def test_index_rejects_malformed_or_duplicate_issues(self):
+        html = '''<ul class="list-point list-page-marb"><li><a href="/c/2026/12/02/1.shtml">福利彩票“快乐8”第2026322期</a><div class="fr">2026-12-02</div></li></ul>'''
+        self.assertEqual(tom.parse_index(html)['2026322'], 'https://www.cwl.gov.cn/c/2026/12/02/1.shtml')
+        with self.assertRaises(ValueError):
+            tom.parse_index('<html></html>')
+
+    def test_next_issue_lock_opens_four_hours_after_previous_draw(self):
+        last = {'issue':'2026315', 'date':'2026-11-25'}
+        early = datetime.fromisoformat('2026-11-26T01:20:00+08:00')
+        locktime = datetime.fromisoformat('2026-11-26T01:32:00+08:00')
+        self.assertIsNone(tom.next_target(last, early, []))
+        plan = tom.next_target(last, locktime, [])
+        self.assertEqual(plan[0:2], ('2026316', '2026-11-26'))
+        self.assertEqual(plan[3], '2026-11-26T02:30:00+08:00')
+
+    def test_holiday_pause_and_post_cutoff(self):
+        last = {'issue': '2026260', 'date': '2026-09-30'}
+        spans = [(date(2026,10,1), date(2026,10,5))]
+        plan = lambda s: tom.next_target(last, datetime.fromisoformat(s + '+08:00'), spans)
+        self.assertIsNone(plan('2026-10-01T01:32:00'))
+        self.assertIsNone(plan('2026-10-05T01:29:59'))
+        self.assertEqual(plan('2026-10-05T01:32:00')[:2], ('2026261','2026-10-05'))
+        self.assertIsNone(plan('2026-10-05T21:00:00'))
+        self.assertIsNone(plan('2026-10-06T01:32:00'))
+
+    def test_lock_is_stable_and_rejects_rewriting_existing_issue(self):
+        last = {'issue':'2026315', 'date':'2026-11-25', 'numbers':list(range(1,21))}
+        series = [last]
+        instant = datetime.fromisoformat('2026-11-26T01:32:00+08:00')
+        selector, _, _, _ = tom.replay(series)
+        first = tom.new_lock(selector, series, {}, instant, [])
+        self.assertEqual(first['issue'], '2026316')
+        self.assertFalse(first['late'])
+        self.assertIsNone(tom.new_lock(selector, series, {'2026316':first}, instant, []))
+        self.assertEqual(tom.unseal(first), {k:v for k,v in first.items() if k!='sha256'})
+        changed = dict(first, date='2026-11-27')
+        with self.assertRaises(ValueError):
+            tom.unseal(changed)
+
+    def test_official_settlement_records_actual_overlap_and_revision(self):
+        groups = {str(k): sorted(BALLS[-k:]) for k in KILL_SIZES}
+        base = {'issue':'2026316','date':'2026-11-26','created_at':'2026-11-26T01:32:00+08:00',
+                'groups':groups,'sha256':'a'*64}
+        drawn = sorted(BALLS[-10:]) + list(range(1,11))
+        drawn = sorted(set(drawn))
+        row = {'issue':'2026316','date':'2026-11-26','numbers':drawn}
+        with tempfile.TemporaryDirectory() as folder:
+            events = tom.settle({'2026316':base},{'2026316':row},Path(folder),True,
+                                datetime.fromisoformat('2026-11-26T22:00:00+08:00'))
+            record = events['2026316'][0]
+            self.assertEqual(record['status'],'settled')
+            self.assertEqual(record['counts']['10'],10)
+            self.assertEqual(len(record['overlaps']['10']),10)
+            persisted = json.loads((Path(folder)/'results/2026316.json').read_text())
+            self.assertEqual(persisted,events['2026316'])
+            later = datetime.fromisoformat('2026-11-27T13:00:00+08:00')
+            self.assertEqual(tom.settle({'2026316':base},{'2026316':row},Path(folder),True,later), events)
+            revised = {**row, 'numbers':list(range(1,21))}
+            after = tom.settle({'2026316':base},{'2026316':revised},Path(folder),True,later)['2026316']
+            self.assertEqual(after[0], record)
+            self.assertEqual(len(after), 2)
+            self.assertEqual(after[1]['counts'], {str(k):0 for k in KILL_SIZES})
+            self.assertEqual(after[1]['lock'], record['lock'])
+
+    def test_current_official_archive_is_contiguous(self):
+        rows, locks = tom.restore(tom.ROOT/'data/official_seed.json.gz',tom.ROOT/'store')
+        series = tom.audit(rows)
+        self.assertEqual(series[0]['issue'],'2020001')
+        self.assertGreaterEqual(series[-1]['issue'],'2026321')
+        self.assertGreaterEqual(len(series),2142)
+        self.assertTrue({'2026316','2026317','2026318','2026319','2026320','2026321'} <= set(rows))
+        self.assertIsInstance(locks,dict)
+
+
+if __name__ == '__main__':
+    unittest.main()

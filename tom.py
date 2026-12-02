@@ -1,0 +1,452 @@
+#!/usr/bin/env python3
+"""Build Tom's GitHub Pages dashboard from the official snapshot and append-only ledger."""
+import argparse
+import csv
+import gzip
+import hashlib
+from collections import Counter, deque
+from datetime import date, datetime, time, timedelta
+from functools import lru_cache
+from math import comb, sqrt
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+from tempfile import NamedTemporaryFile
+from http.client import HTTPException
+from urllib.parse import urljoin
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+from zoneinfo import ZoneInfo
+
+from model import BALLS, Engine, METHODS, KILL_SIZES, kill_sets
+
+ROOT = Path(__file__).resolve().parent
+TZ = ZoneInfo('Asia/Shanghai')
+ORIGIN = 'https://www.cwl.gov.cn'
+SOURCE = ORIGIN + '/html5/ygkj/wqkjgg/kl8/'
+INDEX = ORIGIN + '/ygkj/kl8/wqkj/list.shtml'
+HOME = ORIGIN + '/html5/'
+ARTICLE = re.compile(r'https://www\.cwl\.gov\.cn/(?:html5/)?c/\d{4}/\d\d/\d\d/\d+\.shtml')
+SEED_SHA = '7262d196162c0557c2ae6c01d1c21ae985a7110b3d69dbeeb7164828340d3eb9'
+MODEL = 'tom-walk-forward-v1'
+FIRST = ('2020001', '2020-10-28')
+CUT = time(21)
+START = time(1, 30)
+TARGET = time(2, 30)
+HOLDOUT = '2025-01-01'  # Reporting split. Not proof of prospective or independently held-out performance.
+
+
+def now():
+    return datetime.now(TZ)
+
+
+def stamp(t):
+    return t.isoformat(timespec='seconds')
+
+
+def text(obj):
+    return json.dumps(obj, ensure_ascii=False, separators=(',', ':'), sort_keys=True, allow_nan=False) + '\n'
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def atomic(path, obj):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile(dir=path.parent, mode='w', encoding='utf-8', delete=False) as out:
+        out.write(text(obj))
+    tmp = Path(out.name)
+    tmp.chmod(0o644)
+    tmp.replace(path)
+
+
+def parse_issue(issue):
+    if not re.fullmatch(r'20\d{5}', issue) or not 1 <= int(issue[4:]) <= 366:
+        raise ValueError('无效期号')
+    return issue
+
+
+def nums(value):
+    if not re.fullmatch(r'\s*\d{1,2}(?:\s*,\s*\d{1,2}){19}\s*', value):
+        raise ValueError('官网号码字段格式异常')
+    a = sorted(map(int, value.split(',')))
+    if len(set(a)) != 20 or not 1 <= a[0] <= a[-1] <= 80:
+        raise ValueError('官网号码重复或超界')
+    return a
+
+
+def article_url(url):
+    if not ARTICLE.fullmatch(url):
+        raise ValueError('不是已识别的福彩公告地址')
+    return url
+
+
+def draw(issue, day, numbers, url, checked_at=None):
+    parse_issue(issue)
+    if date.fromisoformat(day).isoformat() != day or day[:4] != issue[:4]:
+        raise ValueError('期号与开奖日期不一致')
+    if numbers != nums(','.join(map(str, numbers))):
+        raise ValueError('号码不是规范的 20 码排序')
+    if url is not None:
+        article_url(url)
+    return {'issue': issue, 'date': day, 'numbers': numbers, 'url': url, 'checked_at': checked_at}
+
+
+def archive(seed):
+    payload = seed.read_bytes()
+    if sha(payload) != SEED_SHA:
+        raise ValueError('历史快照完整性校验失败')
+    rows = {}
+    for raw in json.loads(gzip.decompress(payload)):
+        url = ORIGIN + raw.get('detailsLink', '')
+        item = draw(raw['code'], raw['date'][:10], nums(raw['red']), url if ARTICLE.fullmatch(url) else None)
+        if item['issue'] in rows:
+            raise ValueError('历史快照期号重复')
+        rows[item['issue']] = item
+    return rows
+
+
+def audit(rows):
+    series = sorted(rows.values(), key=lambda r: r['issue'])
+    if not series or (series[0]['issue'], series[0]['date']) != FIRST:
+        raise ValueError('历史不是从首期开始')
+    for a, b in zip(series, series[1:]):
+        ia, ib = a['issue'], b['issue']
+        contiguous = (int(ib) == int(ia) + 1 if ia[:4] == ib[:4]
+                      else int(ib[:4]) == int(ia[:4]) + 1 and ib.endswith('001'))
+        if not contiguous or a['date'] >= b['date']:
+            raise ValueError(f'历史缺期或日期异常：{ia} → {ib}')
+    return series
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def fetch(url):
+    if url not in (HOME, INDEX):
+        article_url(url)
+    req = Request(url, headers={'User-Agent': 'Tom-KL8/1.0 (public draw announcements)', 'Accept': 'text/html'})
+    with build_opener(NoRedirect()).open(req, timeout=12) as response:
+        body = response.read(1_500_001)
+        if len(body) > 1_500_000 or 'html' not in response.headers.get('Content-Type', '').lower():
+            raise ValueError('官网响应格式异常')
+        return body.decode('utf-8-sig')
+
+
+def one(values, label):
+    values = set(values)
+    if len(values) != 1:
+        raise ValueError(f'官网字段缺失或冲突：{label}')
+    return values.pop()
+
+
+def parse_home(html):
+    def tag(cls):
+        return one(re.findall(rf'<div\b[^>]*class=[\'\"]{cls}[\'\"][^>]*>\s*([^<]+?)\s*</div>', html, re.I), cls)
+    return parse_issue(tag('kl8Qh-dom')), article_url(urljoin(HOME, tag('kl8XqLink-dom'))), nums(tag('klRed-dom').strip('[]'))
+
+
+def parse_index(html):
+    region = one(re.findall(r'<ul\b[^>]*class=[\'\"][^\'\"]*\blist-page-marb\b[^\'\"]*[\'\"][^>]*>(.*?)</ul>', html, re.I | re.S), '列表')
+    entries = {}
+    for item in re.findall(r'<li\b[^>]*>(.*?)</li>', region, re.I | re.S):
+        i = parse_issue(one(re.findall(r'快乐\s*8.{0,16}?第\s*(\d{7})', item, re.S), '列表期号'))
+        url = article_url(urljoin(INDEX, one(re.findall(r'\bhref=[\'\"]([^\'\"]+)', item, re.I), '公告链接')))
+        if i in entries:
+            raise ValueError('官网列表期号重复')
+        # Index publication date can differ from article draw date.
+        entries[i] = url
+    if not entries:
+        raise ValueError('官网列表为空')
+    return entries
+
+
+def parse_article(html, url, expected, clock):
+    title = one(re.findall(r'<title\b[^>]*>([^<]+)</title>', html, re.I), '公告标题')
+    issue = one(re.findall(r'快乐\s*8.{0,16}?第\s*(\d{7})\s*期', title), '公告期号')
+    if issue != expected or '开奖公告' not in title:
+        raise ValueError('公告不是预期的快乐8期号')
+    day = one(re.findall(r'开奖日期\s*[：:]\s*(\d{4}-\d\d-\d\d)', html), '开奖日期')
+    if date.fromisoformat(day) > clock.date():
+        raise ValueError('公告开奖日期在未来')
+    field = one(re.findall(r'''\bvar\s+kjh\s*=\s*['"]([^'"\r\n]+)['"]\s*\.split\(\s*['"],['"]\s*\)''', html), '开奖号')
+    return draw(issue, day, nums(field), article_url(url), stamp(clock))
+
+
+def online(rows, clock, recheck=False, get=fetch):
+    index_error = home_error = None
+    try:
+        index = parse_index(get(INDEX))
+    except (OSError, ValueError, HTTPException) as e:
+        index, index_error = {}, str(e)
+    try:
+        issue, link, numbers = parse_home(get(HOME))
+    except (OSError, ValueError, HTTPException) as e:
+        issue, link, numbers, home_error = '', None, None, str(e)
+    links = dict(index)
+    if issue:
+        links[issue] = link
+    if not links:
+        raise ValueError(f'官网首页和索引均不可读：{home_error} / {index_error}')
+    latest = max(links)
+    if latest < max(rows):
+        raise ValueError(f'官网响应比已保存档案更旧（{latest}）')
+    candidate = dict(rows)
+    newest = set(sorted(links)[-(20 if recheck else 1):])
+    redirects = lambda u: u.replace(ORIGIN + '/c/', ORIGIN + '/html5/c/', 1)
+    for key in sorted(links):
+        if key not in rows or key in newest:
+            url = redirects(links[key])
+            row = parse_article(get(url), url, key, clock)
+            if key == issue and row['numbers'] != numbers:
+                raise ValueError('官网首页与公告开奖号不一致，稍后复查')
+            old = candidate.get(key)
+            if not old or (old['date'], old['numbers']) != (row['date'], row['numbers']):
+                candidate[key] = row
+    audit(candidate)  # Refuse to advance the series across a missing official issue.
+    return candidate, {'kind': 'ok' if index and issue else 'partial', 'time': stamp(clock), 'latest': latest,
+                       'note': '首页与静态索引均可读' if index and issue else '仅一个官网入口可读'}
+
+
+def closed_dates():
+    intervals = [('2026-02-14', '2026-02-24'), ('2026-10-01', '2026-10-05')]
+    for x in filter(None, os.environ.get('KL8_CLOSED', '').split(',')):
+        a, b = x.strip().split(':')
+        intervals.append((a, b))
+    spans = [(date.fromisoformat(a), date.fromisoformat(b)) for a, b in intervals]
+    if any(a >= b or (b - a).days > 45 for a, b in spans):
+        raise ValueError('休市区间无效（起日含、末日不含，最长 45 天）')
+    return spans
+
+
+def next_target(last, clock, spans):
+    base = date.fromisoformat(last['date'])
+    target = base + timedelta(days=1)
+    while any(a <= target < b for a, b in spans):
+        target += timedelta(days=1)
+    if not datetime.combine(target, START, TZ) <= clock < datetime.combine(target, CUT, TZ):
+        return None
+    number = int(last['issue'][4:]) + 1 if target.year == base.year else 1
+    return parse_issue(f'{target.year:04}{number:03}'), target.isoformat(), stamp(datetime.combine(target, CUT, TZ)), stamp(datetime.combine(target, TARGET, TZ))
+
+
+def counts(groups, actual):
+    actual = set(actual)
+    return {k: len(actual.intersection(v)) for k, v in groups.items()}
+
+
+class Selector:
+    """Score against the real objective: drawn numbers accidentally excluded (lower is better)."""
+    def __init__(self):
+        self.engine = Engine()
+        self.diffs = {m: deque(maxlen=365) for m in METHODS if m != 'uniform'}
+
+    def predict(self, issue):
+        best, advantage = 'uniform', 0.0
+        for m, history in self.diffs.items():
+            n = len(history)
+            if n < 180:
+                continue
+            mean = sum(history) / n
+            se = sqrt(sum((x - mean)**2 for x in history) / (n-1) / n)
+            if mean > max(.10, 3 * se) and mean > advantage:
+                best, advantage = m, mean
+        ranks = {m: self.engine.ranking(issue, probs) for m, probs in self.engine.distributions().items()}
+        return best, ranks
+
+    def observe(self, ranks, actual):
+        metrics = {m: counts(kill_sets(rank), actual) for m, rank in ranks.items()}
+        base = sum(metrics['uniform'].values()) / len(KILL_SIZES)
+        for m, history in self.diffs.items():
+            history.append(base - sum(metrics[m].values()) / len(KILL_SIZES))
+        self.engine.history.append(frozenset(actual))
+        return metrics
+
+
+@lru_cache(maxsize=10)
+def chance_zero(k):
+    return comb(60, k) / comb(80, k)
+
+
+def replay(series):
+    selector = Selector()
+    detail, choices = [], Counter()
+    stats = {name: {m: {str(k): Counter() for k in KILL_SIZES} for m in (*METHODS, 'selected')}
+             for name in ('all', 'recent', 'since2025')}
+    for idx, row in enumerate(series):
+        method, ranks = selector.predict(row['issue'])
+        metric = selector.observe(ranks, row['numbers'])
+        metric['selected'] = metric[method]
+        choices[method] += 1
+        detail.append({'issue': row['issue'], 'method': method, 'counts': metric['selected'], 'uniform': metric['uniform']})
+        windows = ['all'] + (['recent'] if idx >= len(series)-365 else []) + (['since2025'] if row['date'] >= HOLDOUT else [])
+        for window in windows:
+            for m, group in metric.items():
+                for k, value in group.items():
+                    stats[window][m][k][value] += 1
+    def summary(hist):
+        n = sum(hist.values())
+        return {'n': n, 'mean': sum(h*c for h,c in hist.items())/n if n else None, 'zero': hist[0], 'hist': dict(hist)}
+    report = {w: {m: {k: summary(h) for k,h in groups.items()} for m,groups in v.items()} for w,v in stats.items()}
+    return selector, detail, report, dict(choices)
+
+
+def seal(body):
+    return {**body, 'sha256': sha(text(body).encode())}
+
+
+def unseal(record):
+    body = {k: v for k,v in record.items() if k != 'sha256'}
+    if seal(body) != record:
+        raise ValueError('锁号摘要校验失败')
+    return body
+
+
+def new_lock(selector, series, locks, clock, spans):
+    last = series[-1]
+    plan = next_target(last, clock, spans)
+    if not plan:
+        return None
+    issue, day, cutoff, deadline = plan
+    if issue in locks or any(l['date'] == day for l in locks.values()):
+        return None
+    prior = {r['issue'] for r in series}
+    if issue in prior or (clock + timedelta(minutes=2)) >= datetime.fromisoformat(cutoff):
+        return None
+    method, ranks = selector.predict(issue)
+    return seal({'issue': issue, 'date': day, 'created_at': stamp(clock), 'cutoff_at': cutoff,
+                 'target_by': deadline, 'late': clock >= datetime.fromisoformat(deadline), 'estimated': True,
+                 'history_last': last['issue'], 'history_count': len(series), 'method': method,
+                 'version': MODEL, 'groups': kill_sets(ranks[method])})
+
+
+def settle(locks, rows, ledger, save, clock):
+    batches = {}
+    for issue, lock in sorted(locks.items()):
+        row = rows.get(issue)
+        path = ledger/'results'/f'{issue}.json'
+        events = json.loads(path.read_text(encoding='utf-8')) if path.is_file() else []
+        if any(e['issue'] != issue or e['lock'] != lock['sha256'] for e in events):
+            raise ValueError('结算与原锁号不匹配')
+        if row:
+            revision = sha(text([row['date'], row['numbers']]).encode())
+            if not events or events[-1]['draw_revision'] != revision:
+                valid = (lock['date'] == row['date'] and datetime.fromisoformat(lock['created_at']) <
+                         datetime.combine(date.fromisoformat(row['date']), CUT, TZ))
+                actual = set(row['numbers'])
+                hits = {k: sorted(actual.intersection(v)) for k,v in lock['groups'].items()} if valid else {}
+                events.append({'issue': issue, 'date': row['date'], 'lock': lock['sha256'], 'draw_revision': revision,
+                               'settled_at': stamp(clock), 'status': 'settled' if valid else 'date_mismatch',
+                               'overlaps': hits, 'counts': {k:len(v) for k,v in hits.items()}})
+                if save:
+                    atomic(path, events)
+        if events:
+            batches[issue] = events
+    return batches
+
+
+def restore(seed, ledger):
+    rows = archive(seed)
+    for p in sorted((ledger/'draws').glob('*.json')):
+        r = json.loads(p.read_text(encoding='utf-8'))
+        if p.stem != r['issue']:
+            raise ValueError('公告档案文件名与期号不符')
+        rows[p.stem] = draw(r['issue'], r['date'], r['numbers'], r['url'], r['checked_at'])
+    locks = {}
+    lock_days = set()
+    for p in sorted((ledger/'locks').glob('*.json')):
+        record = json.loads(p.read_text(encoding='utf-8'))
+        body = unseal(record)
+        groups = body['groups']
+        if (body['issue'] != p.stem or body['date'] in lock_days or set(groups) != set(map(str, KILL_SIZES))
+            or any(len(groups[str(k)]) != k or len(set(groups[str(k)])) != k
+                   or not set(groups[str(k)]).issubset(BALLS) for k in KILL_SIZES)
+            or any(not set(groups[str(k)]).issubset(groups[str(j)]) for k,j in zip(KILL_SIZES,KILL_SIZES[1:]))):
+            raise ValueError('锁号内容与期号或档位不符')
+        lock_days.add(body['date'])
+        locks[p.stem] = record
+    audit(rows)
+    return rows, locks
+
+
+def build(out, series, locks, events, sync, detail, stats, choices, clock, spans, selector_method):
+    out.mkdir(parents=True, exist_ok=True)
+    for asset in ('index.html', 'style.css', 'app.js'):
+        shutil.copyfile(ROOT/'site'/asset, out/asset)
+    (out/'.nojekyll').touch()
+    revision = sha(text([series, locks, events, detail]).encode())[:20]
+    index = {x['issue']: x for x in series}
+    pending = next((l for i,l in reversed(sorted(locks.items())) if i not in index and l['date'] >= clock.date().isoformat()), None)
+    data = out/'data'
+    archive_data = [{'draw':r,'test':b} for r,b in zip(reversed(series), reversed(detail))]
+    atomic(data/f'history-{revision}.json', archive_data)
+    live = [{'lock':l,'draw':index.get(i),'events':events.get(i,[])} for i,l in reversed(sorted(locks.items()))]
+    atomic(data/'state.json', {'built_at': stamp(clock), 'source': SOURCE, 'latest': series[-1], 'first': series[0],
+                              'total': len(series), 'pending': pending, 'live': live, 'sync': sync, 'stats': stats,
+                              'choices': choices, 'revision': revision, 'history': f'history-{revision}.json',
+                              'baseline': {str(k): {'mean': k/4, 'zero': chance_zero(k)} for k in KILL_SIZES},
+                              'closed_today': any(a <= clock.date() < b for a,b in spans), 'model': MODEL,
+                              'next_method': selector_method})
+    with (out/'history.csv').open('w', encoding='utf-8-sig', newline='') as f:
+        w = csv.writer(f)
+        w.writerow(['issue','date','numbers','official_url','backtest_model',*(f'excluded_drawn_{k}' for k in KILL_SIZES)])
+        for r,b in zip(series,detail):
+            w.writerow([r['issue'],r['date'],' '.join(f'{n:02}' for n in r['numbers']),r['url'],b['method'],
+                        *(b['counts'][str(k)] for k in KILL_SIZES)])
+    return revision
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--offline', action='store_true')
+    parser.add_argument('--recheck', action='store_true', help='Recheck current official index, not the entire historical snapshot')
+    parser.add_argument('--persist', action='store_true', help='Write official increments, settlements and eligible new locks')
+    parser.add_argument('--no-lock', action='store_true')
+    parser.add_argument('--output', type=Path, default=ROOT/'_site')
+    a = parser.parse_args()
+    ledger = ROOT/'store'
+    rows, locks = restore(ROOT/'data'/'official_seed.json.gz', ledger)
+    previous = rows
+    spans = closed_dates()
+    if a.offline:
+        sync = {'kind':'offline', 'time':None, 'note':'随包档案 · 未检查官网'}
+    else:
+        try:
+            rows, sync = online(rows, now(), a.recheck)
+        except (OSError, ValueError, HTTPException) as e:
+            print(f'Official sync failed: {e}', flush=True)
+            sync = {'kind':'error', 'time':stamp(now()), 'note':'官网核验未完成，保留上次档案'}
+    series = audit(rows)
+    selector, detail, stats, choices = replay(series)
+    clock = now()
+    created = None
+    save = a.persist and not a.offline and sync['kind'] in ('ok', 'partial')
+    if sync['kind'] in ('ok', 'partial') and clock.time() >= time(21,32) and series[-1]['date'] < clock.date().isoformat() and not any(a <= clock.date() < b for a,b in spans):
+        sync = {**sync, 'kind':'pending', 'note':'官网尚未更新今日开奖'}
+    if save:
+        for i,r in rows.items():
+            if r != previous.get(i):
+                atomic(ledger/'draws'/f'{i}.json', r)
+        if not a.no_lock:
+            created = new_lock(selector, series, locks, clock, spans)
+            if created:
+                path = ledger/'locks'/f"{created['issue']}.json"
+                path.parent.mkdir(parents=True, exist_ok=True)
+                with path.open('x', encoding='utf-8') as f:
+                    f.write(text(created))
+                locks[created['issue']] = created
+    events = settle(locks, rows, ledger, save, clock)
+    rev = build(a.output, series, locks, events, sync, detail, stats, choices, clock, spans, selector.predict(series[-1]['issue'])[0])
+    if os.environ.get('GITHUB_OUTPUT'):
+        with Path(os.environ['GITHUB_OUTPUT']).open('a', encoding='utf-8') as f:
+            print('new_cutoff=' + (created['cutoff_at'] if created else ''), file=f)
+            print('sync=' + sync['kind'], file=f)
+    print(text({'total':len(series),'latest':series[-1]['issue'],'lock':created,'choices':choices,'revision':rev,'sync':sync}), end='')
+
+
+if __name__ == '__main__':
+    main()
