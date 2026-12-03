@@ -25,6 +25,10 @@ python3 -B tom.py --persist --record-sync
 python3 -B tom.py --from-ledger
 git add -- store
 git diff --cached --check
+receipt_changed=false
+if ! git diff --cached --quiet -- store/receipt.json; then
+  receipt_changed=true
+fi
 if ! git diff --cached --quiet; then
   python3 -B - <<'PY'
 import json, subprocess
@@ -41,5 +45,10 @@ PY
   git commit -m 'Sync official KL8 results from authorized device'
   git push origin "HEAD:refs/heads/$branch"
 fi
-gh workflow run pages.yml --repo "$repo" --ref "$branch" -f from_ledger=true
-printf '已触发发布，请查看 https://github.com/%s/actions/workflows/pages.yml\n' "$repo"
+if [[ "$receipt_changed" == 'true' ]]; then
+  echo '已推送核验回执，GitHub Actions 将自动发布。'
+else
+  gh workflow run pages.yml --repo "$repo" --ref "$branch" -f from_ledger=true
+  echo '回执无变化，已手动触发重新发布。'
+fi
+printf '发布进度：https://github.com/%s/actions/workflows/pages.yml\n' "$repo"

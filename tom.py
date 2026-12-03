@@ -7,6 +7,7 @@ import hashlib
 from collections import Counter, deque
 from datetime import date, datetime, time, timedelta
 from functools import lru_cache
+from html import unescape
 from math import comb, sqrt
 import json
 import os
@@ -27,7 +28,9 @@ ORIGIN = 'https://www.cwl.gov.cn'
 SOURCE = ORIGIN + '/html5/ygkj/wqkjgg/kl8/'
 INDEX = ORIGIN + '/ygkj/kl8/wqkj/list.shtml'
 HOME = ORIGIN + '/html5/'
-ARTICLE = re.compile(r'https://www\.cwl\.gov\.cn/(?:html5/)?c/\d{4}/\d\d/\d\d/\d+\.shtml')
+GUANGDONG = 'https://www.gdfc.org.cn/lottery/kl8.html?period=100'
+ARTICLE = re.compile(r'https://www\.cwl\.gov\.cn/(?:html5/)?c/(\d{4})/(\d\d)/(\d\d)/\d+\.shtml')
+SYNC_ERRORS = (OSError, ValueError, HTTPException)
 SEED_SHA = '7262d196162c0557c2ae6c01d1c21ae985a7110b3d69dbeeb7164828340d3eb9'
 MODEL = 'tom-walk-forward-v1'
 FIRST = ('2020001', '2020-10-28')
@@ -83,7 +86,7 @@ def article_url(url):
     return url
 
 
-def draw(issue, day, numbers, url, checked_at=None):
+def draw(issue, day, numbers, url, checked_at=None, source=None):
     parse_issue(issue)
     if date.fromisoformat(day).isoformat() != day or day[:4] != issue[:4]:
         raise ValueError('期号与开奖日期不一致')
@@ -91,7 +94,12 @@ def draw(issue, day, numbers, url, checked_at=None):
         raise ValueError('号码不是规范的 20 码排序')
     if url is not None:
         article_url(url)
-    return {'issue': issue, 'date': day, 'numbers': numbers, 'url': url, 'checked_at': checked_at}
+    item = {'issue': issue, 'date': day, 'numbers': numbers, 'url': url, 'checked_at': checked_at}
+    if source is not None:
+        if source != 'guangdong':
+            raise ValueError('未知的开奖备用来源')
+        item['source'] = source
+    return item
 
 
 def archive(seed):
@@ -127,7 +135,7 @@ class NoRedirect(HTTPRedirectHandler):
 
 
 def fetch(url):
-    if url not in (HOME, INDEX):
+    if url not in (HOME, INDEX, GUANGDONG):
         article_url(url)
     req = Request(url, headers={'User-Agent': 'Tom-KL8/1.0 (public draw announcements)', 'Accept': 'text/html'})
     with build_opener(NoRedirect()).open(req, timeout=12) as response:
@@ -177,7 +185,75 @@ def parse_article(html, url, expected, clock):
     return draw(issue, day, nums(field), article_url(url), stamp(clock))
 
 
-def online(rows, clock, recheck=False, get=fetch):
+class SourceConflict(ValueError):
+    """Sources disagree about a draw; do not silently switch sources."""
+
+
+def result_key(row):
+    return row['date'], row['numbers']
+
+
+def on_break(day, spans):
+    return any(a <= day < b for a, b in spans)
+
+
+def expected_draw_day(clock, spans):
+    day = clock.date() - timedelta(days=clock.time() < time(21, 32))
+    while on_break(day, spans):
+        day -= timedelta(days=1)
+    return day
+
+
+def parse_guangdong(html, clock):
+    table = one(re.findall(r'<table\b[^>]*\blottery-game-draw-table--kl8\b[^>]*>(.*?)</table\s*>',
+                           html, re.I | re.S), '广东福彩快乐8开奖表')
+    entries = {}
+    for tr in re.findall(r'<tr\b[^>]*>(.*?)</tr\s*>', table, re.I | re.S):
+        cells = re.findall(r'<td\b[^>]*>(.*?)</td\s*>', tr, re.I | re.S)
+        if not cells:
+            continue
+        if len(cells) != 3:
+            raise ValueError('广东福彩开奖行格式异常')
+        issue = parse_issue(cells[0].strip())
+        url = article_url(unescape(one(re.findall(r'''\bhref\s*=\s*["']([^"']+)["']''', cells[2], re.I), '广东福彩公告链接')))
+        day = '-'.join(ARTICLE.fullmatch(url).groups())
+        if issue in entries or date.fromisoformat(day) > clock.date():
+            raise ValueError('广东福彩期号重复或日期在未来')
+        fields = re.findall(r'''<span\b[^>]*\bclass=["']lottery-ball["'][^>]*>\s*(\d{1,2})\s*</span\s*>''', cells[1], re.I)
+        entries[issue] = draw(issue, day, nums(','.join(fields)), url, stamp(clock), 'guangdong')
+    if not entries:
+        raise ValueError('广东福彩开奖表为空')
+    return entries
+
+
+def with_guangdong(rows, clock, spans, get, observed):
+    regional = parse_guangdong(get(GUANGDONG), clock)
+    tip = max(rows)
+    if tip not in regional:
+        raise ValueError('广东福彩开奖表未覆盖档案末期，不能接续')
+    if regional[tip]['date'] != rows[tip]['date'] or any(
+            rows[key]['numbers'] != regional[key]['numbers'] for key in rows.keys() & regional.keys()):
+        raise SourceConflict('广东福彩与已核验档案的日期或号码不一致')
+    for key in regional.keys() & observed.keys():
+        day, numbers = observed[key]
+        if regional[key]['numbers'] != numbers or (key > tip and day and regional[key]['date'] != day):
+            raise SourceConflict(f'{key} 期全国福彩与广东福彩数据不一致')
+    candidate = dict(rows)
+    day = date.fromisoformat(rows[tip]['date'])
+    for issue in sorted(key for key in regional if key > tip):
+        day += timedelta(days=1)
+        while on_break(day, spans):
+            day += timedelta(days=1)
+        row = regional[issue]
+        if row['date'] != day.isoformat():
+            raise ValueError(f'{issue} 期广东福彩公告链接日期与开奖日历不一致')
+        candidate[issue] = row
+    audit(candidate)
+    return candidate, {'kind': 'backup', 'time': stamp(clock), 'latest': max(candidate),
+                       'note': '由广东福彩官方开奖表核验', 'source': GUANGDONG}
+
+
+def online_national(rows, clock, recheck, get, observed):
     index_error = home_error = None
     try:
         index = parse_index(get(INDEX))
@@ -190,6 +266,7 @@ def online(rows, clock, recheck=False, get=fetch):
     links = dict(index)
     if issue:
         links[issue] = link
+        observed[issue] = (None, numbers)
     if not links:
         raise ValueError(f'官网首页和索引均不可读：{home_error} / {index_error}')
     latest = max(links)
@@ -199,17 +276,46 @@ def online(rows, clock, recheck=False, get=fetch):
     newest = set(sorted(links)[-(20 if recheck else 1):])
     redirects = lambda u: u.replace(ORIGIN + '/c/', ORIGIN + '/html5/c/', 1)
     for key in sorted(links):
-        if key not in rows or key in newest:
+        old = rows.get(key)
+        if not old or key in newest or old.get('source') == 'guangdong':
             url = redirects(links[key])
             row = parse_article(get(url), url, key, clock)
             if key == issue and row['numbers'] != numbers:
-                raise ValueError('官网首页与公告开奖号不一致，稍后复查')
-            old = candidate.get(key)
-            if not old or (old['date'], old['numbers']) != (row['date'], row['numbers']):
+                raise SourceConflict('官网首页与公告开奖号不一致，稍后复查')
+            observed[key] = result_key(row)
+            from_backup = old is not None and old.get('source') == 'guangdong'
+            if from_backup and result_key(old) != result_key(row):
+                raise SourceConflict(f'{key} 期全国福彩公告与已归档的广东福彩数据不一致')
+            if not old or result_key(old) != result_key(row) or from_backup:
                 candidate[key] = row
     audit(candidate)  # Refuse to advance the series across a missing official issue.
     return candidate, {'kind': 'ok' if index and issue else 'partial', 'time': stamp(clock), 'latest': latest,
                        'note': '首页与静态索引均可读' if index and issue else '仅一个官网入口可读'}
+
+
+def online(rows, clock, recheck=False, get=fetch, spans=()):
+    observed = {}
+    try:
+        national, sync = online_national(rows, clock, recheck, get, observed)
+    except SourceConflict:
+        raise
+    except SYNC_ERRORS as e:
+        try:
+            regional, sync = with_guangdong(rows, clock, spans, get, observed)
+            return regional, {**sync, 'primary_error': str(e)}
+        except SourceConflict:
+            raise
+        except SYNC_ERRORS as backup_error:
+            raise ValueError(f'全国福彩：{e}；广东福彩：{backup_error}') from backup_error
+    if date.fromisoformat(national[max(national)]['date']) >= expected_draw_day(clock, spans):
+        return national, sync
+    try:
+        regional, backup_sync = with_guangdong(national, clock, spans, get, observed)
+    except SourceConflict:
+        raise
+    except SYNC_ERRORS as e:
+        return national, {**sync, 'backup_error': str(e)}
+    return (regional, backup_sync) if max(regional) > max(national) else (national, sync)
 
 
 def closed_dates():
@@ -449,7 +555,7 @@ def restore(seed, ledger):
         r = json.loads(p.read_text(encoding='utf-8'))
         if p.stem != r['issue']:
             raise ValueError('公告档案文件名与期号不符')
-        rows[p.stem] = draw(r['issue'], r['date'], r['numbers'], r['url'], r['checked_at'])
+        rows[p.stem] = draw(r['issue'], r['date'], r['numbers'], r['url'], r['checked_at'], r.get('source'))
     locks = {}
     lock_days = set()
     for p in sorted((ledger/'locks').glob('*.json')):
@@ -505,7 +611,7 @@ def ledger_receipt(ledger, series, clock):
     receipt = json.loads(path.read_text(encoding='utf-8'))
     last = series[-1]
     checked = datetime.fromisoformat(receipt['time'])
-    if checked.tzinfo is None or checked > clock or receipt['kind'] not in ('ok', 'partial', 'pending'):
+    if checked.tzinfo is None or checked > clock or receipt['kind'] not in ('ok', 'partial', 'backup', 'pending'):
         raise ValueError('无效的设备核验回执')
     if receipt['latest'] != last['issue'] or receipt['draw_sha256'] != sha(text(last).encode()):
         return None  # A newer archive superseded the device receipt.
@@ -540,8 +646,8 @@ def main():
         sync = {'kind':'offline', 'time':None, 'note':'随包档案 · 未检查官网'}
     else:
         try:
-            rows, sync = online(rows, now(), a.recheck)
-        except (OSError, ValueError, HTTPException) as e:
+            rows, sync = online(rows, now(), a.recheck, spans=spans)
+        except SYNC_ERRORS as e:
             print(f'Official sync failed: {e}', flush=True)
             if a.record_sync:
                 raise SystemExit(1) from None
@@ -555,9 +661,11 @@ def main():
     selector, detail, stats, choices = replay(series)
     clock = now()
     created = None
-    save = a.persist and not a.offline and sync['kind'] in ('ok', 'partial')
-    if sync['kind'] in ('ok', 'partial') and clock.time() >= time(21,32) and series[-1]['date'] < clock.date().isoformat() and not any(a <= clock.date() < b for a,b in spans):
-        sync = {**sync, 'kind':'pending', 'note':'官网尚未更新今日开奖'}
+    verified = sync['kind'] in ('ok', 'partial', 'backup')
+    save = a.persist and verified
+    draw_behind = date.fromisoformat(series[-1]['date']) < expected_draw_day(clock, spans)
+    if verified and draw_behind:
+        sync = {**sync, 'kind': 'pending', 'note': '官方来源尚未补齐应开奖期'}
     if save:
         for i,r in rows.items():
             if r != previous.get(i):
@@ -580,6 +688,8 @@ def main():
         with Path(os.environ['GITHUB_OUTPUT']).open('a', encoding='utf-8') as f:
             print('new_cutoff=' + (created['cutoff_at'] if created else ''), file=f)
             print('sync=' + sync['kind'], file=f)
+            print('latest_issue=' + series[-1]['issue'], file=f)
+            print('draw_behind=' + str(draw_behind).lower(), file=f)
     print(text({'total':len(series),'latest':series[-1]['issue'],'lock':created,'choices':choices,'revision':rev,'sync':sync}), end='')
 
 

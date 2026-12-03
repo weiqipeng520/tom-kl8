@@ -11,6 +11,9 @@ on:
         description: 只发布由手机核验并提交的档案，不在云端重新抓取
         type: boolean
         default: false
+  push:
+    paths:
+      - 'store/receipt.json'
   schedule:
     # 20:17 Beijing: check official recent history before the live draw window.
     - cron: '17 12 * * *'
@@ -50,7 +53,7 @@ jobs:
         id: build
         env:
           RECHECK: ${{ github.event_name == 'workflow_dispatch' && inputs.recheck || github.event_name == 'schedule' && github.event.schedule == '17 12 * * *' }}
-          FROM_LEDGER: ${{ github.event_name == 'workflow_dispatch' && inputs.from_ledger }}
+          FROM_LEDGER: ${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.from_ledger) }}
           KL8_CLOSED: ${{ vars.KL8_CLOSED }}
           PYTHONDONTWRITEBYTECODE: '1'
         shell: bash
@@ -63,6 +66,18 @@ jobs:
             python3 -B tom.py --persist
           fi
           test -s _site/data/state.json
+      - name: Report draw sync status
+        env:
+          DRAW_SYNC: ${{ steps.build.outputs.sync }}
+          LATEST_ISSUE: ${{ steps.build.outputs.latest_issue }}
+          DRAW_BEHIND: ${{ steps.build.outputs.draw_behind }}
+        shell: bash
+        run: |
+          printf '### 快乐8开奖同步\n\n档案末期：`%s` · 同步状态：`%s`\n' \
+            "$LATEST_ISSUE" "$DRAW_SYNC" >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$DRAW_BEHIND" == 'true' || "$DRAW_SYNC" == 'error' || "$DRAW_SYNC" == 'error_device' ]]; then
+            echo '::warning::官方开奖档案欠期或来源核验失败；页面发布成功不代表新开奖已同步，请检查同步日志。'
+          fi
       - name: Persist locks and official source records before deployment
         env:
           NEW_CUTOFF: ${{ steps.build.outputs.new_cutoff }}

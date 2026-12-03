@@ -3,10 +3,106 @@ import tempfile
 import unittest
 from datetime import date, datetime
 from pathlib import Path
+from urllib.error import HTTPError
 from zoneinfo import ZoneInfo
 
 import tom
 from model import BALLS, KILL_SIZES, kill_sets, prediction_sets
+
+
+def guangdong_table(*entries):
+    rows = ['<tr><th>期号</th><th>中奖号码</th><th>详情</th></tr>']
+    for issue, day, numbers in entries:
+        balls = ''.join(f'<span class="lottery-ball">{n:02}</span>' for n in numbers)
+        url = f'{tom.ORIGIN}/c/{day.replace("-", "/")}/1.shtml'
+        rows.append(f'<tr><td>{issue}</td><td>{balls}</td><td><a href="{url}">公告详情</a></td></tr>')
+    return '<table class="lottery-game-draw-table--kl8">' + ''.join(rows) + '</table>'
+
+
+class OfficialSyncTests(unittest.TestCase):
+    clock = datetime.fromisoformat('2020-10-30T10:00:00+08:00')
+    first = ('2020001', '2020-10-28', list(range(1, 21)))
+    second = ('2020002', '2020-10-29', list(range(2, 22)))
+
+    def fixture(self, *entries, national=None):
+        def get(url):
+            if url == tom.GUANGDONG:
+                return guangdong_table(*entries)
+            if national is not None and url in national:
+                return national[url]
+            raise HTTPError(url, 403, 'Forbidden', None, None)
+        return get
+
+    def setUp(self):
+        self.rows = {'2020001': tom.draw(*self.first, None)}
+
+    def test_403_adds_verified_draw_without_rewriting_old_record(self):
+        rows, sync = tom.online(self.rows, self.clock, get=self.fixture(self.second, self.first))
+        self.assertEqual((sync['kind'], sync['latest']), ('backup', '2020002'))
+        self.assertIn('HTTP Error 403', sync['primary_error'])
+        self.assertEqual(rows['2020002']['numbers'], self.second[2])
+        self.assertEqual(rows['2020002']['source'], 'guangdong')
+        self.assertEqual(rows['2020001'], self.rows['2020001'])
+        self.assertEqual(len(self.rows), 1)
+
+    def test_lagging_national_data_tries_backup_next_morning(self):
+        url = f'{tom.ORIGIN}/html5/c/2020/10/28/1.shtml'
+        balls = ','.join(map(str, self.first[2]))
+        article = (f'<title>快乐8第2020001期开奖公告</title>开奖日期：2020-10-28 '
+                   f"<script>var kjh = '{balls}'.split(',')</script>")
+        home = (f'<div class="kl8Qh-dom">2020001</div><div class="kl8XqLink-dom">{url}</div>'
+                f'<div class="klRed-dom">[{balls}]</div>')
+        _, sync = tom.online(self.rows, self.clock, get=self.fixture(self.second, self.first,
+                                                                     national={tom.HOME: home, url: article}))
+        self.assertEqual((sync['kind'], sync['latest']), ('backup', '2020002'))
+        self.assertNotIn('primary_error', sync)
+
+    def test_national_article_supersedes_matching_backup_provenance(self):
+        rows, _ = tom.online(self.rows, self.clock, get=self.fixture(self.second, self.first))
+        url = f'{tom.ORIGIN}/html5/c/2020/10/29/1.shtml'
+        balls = ','.join(map(str, self.second[2]))
+        article = (f'<title>快乐8第2020002期开奖公告</title>开奖日期：2020-10-29 '
+                   f"<script>var kjh = '{balls}'.split(',')</script>")
+        home = (f'<div class="kl8Qh-dom">2020002</div><div class="kl8XqLink-dom">{url}</div>'
+                f'<div class="klRed-dom">[{balls}]</div>')
+        updated, sync = tom.online(rows, self.clock, get=self.fixture(national={tom.HOME: home, url: article}))
+        self.assertEqual(sync['kind'], 'partial')
+        self.assertNotIn('source', updated['2020002'])
+        self.assertEqual(updated['2020002']['numbers'], self.second[2])
+        other_balls = ','.join(map(str, self.first[2]))
+        conflict = self.fixture(national={tom.HOME: home.replace(balls, other_balls),
+                                          url: article.replace(balls, other_balls)})
+        with self.assertRaisesRegex(tom.SourceConflict, '已归档的广东福彩'):
+            tom.online(rows, self.clock, get=conflict)
+        self.assertEqual(rows['2020002']['source'], 'guangdong')
+
+    def test_backup_refuses_gap_invalid_date_and_missing_anchor(self):
+        for entries, error in (
+            ((('2020003', '2020-10-29', self.second[2]), self.first), '历史缺期'),
+            ((('2020002', '2020-10-30', self.second[2]), self.first), '开奖日历'),
+            ((self.second,), '未覆盖档案末期'),
+        ):
+            with self.subTest(error=error), self.assertRaisesRegex(ValueError, error):
+                tom.online(self.rows, self.clock, get=self.fixture(*entries))
+
+    def test_backup_refuses_to_disagree_with_archive_or_national_home(self):
+        conflicting = ('2020001', '2020-10-28', self.second[2])
+        with self.assertRaisesRegex(tom.SourceConflict, '已核验档案'):
+            tom.online(self.rows, self.clock, get=self.fixture(self.second, conflicting))
+        url = f'{tom.ORIGIN}/html5/c/2020/10/29/1.shtml'
+        balls = ','.join(map(str, self.first[2]))
+        home = (f'<div class="kl8Qh-dom">2020002</div><div class="kl8XqLink-dom">{url}</div>'
+                f'<div class="klRed-dom">[{balls}]</div>')
+        with self.assertRaisesRegex(tom.SourceConflict, '全国福彩与广东福彩'):
+            tom.online(self.rows, self.clock, get=self.fixture(self.second, self.first, national={tom.HOME: home}))
+
+    def test_expected_draw_day_late_at_night_and_on_holidays(self):
+        t = datetime.fromisoformat('2020-10-30T21:32:00+08:00')
+        spans = [(date(2020, 10, 29), date(2020, 10, 31))]
+        self.assertEqual(tom.expected_draw_day(self.clock, []), date(2020, 10, 29))
+        self.assertEqual(tom.expected_draw_day(t, []), date(2020, 10, 30))
+        self.assertEqual(tom.expected_draw_day(t, spans), date(2020, 10, 28))
+        self.assertEqual(tom.expected_draw_day(self.clock, spans), date(2020, 10, 28))
 
 
 class TomTests(unittest.TestCase):
