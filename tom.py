@@ -35,8 +35,11 @@ SEED_SHA = '7262d196162c0557c2ae6c01d1c21ae985a7110b3d69dbeeb7164828340d3eb9'
 MODEL = 'tom-walk-forward-v1'
 FIRST = ('2020001', '2020-10-28')
 CUT = time(21)
-START = time(1, 30)
-TARGET = time(2, 30)
+DRAW_TIME = time(21, 30)
+SYNC_START = time(21, 32)
+LOCK_WINDOW = timedelta(hours=1)
+REOPEN_START = time(1, 30)
+REOPEN_TARGET = time(2, 30)
 HOLDOUT = '2025-01-01'  # Reporting split. Not proof of prospective or independently held-out performance.
 
 
@@ -198,7 +201,7 @@ def on_break(day, spans):
 
 
 def expected_draw_day(clock, spans):
-    day = clock.date() - timedelta(days=clock.time() < time(21, 32))
+    day = clock.date() - timedelta(days=clock.time() < SYNC_START)
     while on_break(day, spans):
         day -= timedelta(days=1)
     return day
@@ -332,12 +335,20 @@ def closed_dates():
 def next_target(last, clock, spans):
     base = date.fromisoformat(last['date'])
     target = base + timedelta(days=1)
-    while any(a <= target < b for a, b in spans):
+    while on_break(target, spans):
         target += timedelta(days=1)
-    if not datetime.combine(target, START, TZ) <= clock < datetime.combine(target, CUT, TZ):
+    if target > base + timedelta(days=1):
+        # Do not create a lock during a configured multi-day closure.
+        window_start = datetime.combine(target, REOPEN_START, TZ)
+        target_by = datetime.combine(target, REOPEN_TARGET, TZ)
+    else:
+        window_start = datetime.combine(base, DRAW_TIME, TZ)
+        target_by = window_start + LOCK_WINDOW
+    cutoff = datetime.combine(target, CUT, TZ)
+    if not window_start <= clock < cutoff:
         return None
     number = int(last['issue'][4:]) + 1 if target.year == base.year else 1
-    return parse_issue(f'{target.year:04}{number:03}'), target.isoformat(), stamp(datetime.combine(target, CUT, TZ)), stamp(datetime.combine(target, TARGET, TZ))
+    return parse_issue(f'{target.year:04}{number:03}'), target.isoformat(), stamp(cutoff), stamp(target_by)
 
 
 def counts(groups, actual):
@@ -670,7 +681,7 @@ def main():
         for i,r in rows.items():
             if r != previous.get(i):
                 atomic(ledger/'draws'/f'{i}.json', r)
-        if not a.no_lock:
+        if not a.no_lock and not draw_behind:
             created = new_lock(selector, series, locks, clock, spans)
             if created:
                 path = ledger/'locks'/f"{created['issue']}.json"
@@ -690,6 +701,8 @@ def main():
             print('sync=' + sync['kind'], file=f)
             print('latest_issue=' + series[-1]['issue'], file=f)
             print('draw_behind=' + str(draw_behind).lower(), file=f)
+            print('locked_issue=' + (created['issue'] if created else ''), file=f)
+            print('lock_timing=' + (('late' if created['late'] else 'on_time') if created else ''), file=f)
     print(text({'total':len(series),'latest':series[-1]['issue'],'lock':created,'choices':choices,'revision':rev,'sync':sync}), end='')
 
 

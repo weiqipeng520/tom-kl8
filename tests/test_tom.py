@@ -1,9 +1,13 @@
+import io
 import json
 import tempfile
+from contextlib import redirect_stdout
+from functools import partial
 import unittest
 from datetime import date, datetime
 from pathlib import Path
 from urllib.error import HTTPError
+from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 import tom
@@ -104,6 +108,54 @@ class OfficialSyncTests(unittest.TestCase):
         self.assertEqual(tom.expected_draw_day(t, spans), date(2020, 10, 28))
         self.assertEqual(tom.expected_draw_day(self.clock, spans), date(2020, 10, 28))
 
+    def test_scheduled_sync_waits_for_draw_then_settles_and_locks_once(self):
+        clock = datetime.fromisoformat('2020-10-29T21:37:00+08:00')
+        series = tom.audit(self.rows)
+        selector, _, _, _ = tom.replay(series)
+        previous = tom.new_lock(selector, series, {}, datetime.fromisoformat('2020-10-28T21:37:00+08:00'), [])
+        online = tom.online
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            ledger = root/'store'
+            old_lock_path = ledger/'locks/2020002.json'
+            new_lock_path = ledger/'locks/2020003.json'
+            outputs = root/'github-output'
+            tom.atomic(old_lock_path, previous)
+            original = old_lock_path.read_bytes()
+
+            def run(*entries):
+                outputs.write_text('', encoding='utf-8')
+                with patch.object(tom, 'online', partial(online, get=self.fixture(*entries))), redirect_stdout(io.StringIO()):
+                    tom.main()
+                return json.loads((root/'_site/data/state.json').read_text(encoding='utf-8'))
+
+            with (patch.object(tom, 'ROOT', root), patch.object(tom, 'archive', return_value=dict(self.rows)),
+                  patch.object(tom, 'now', return_value=clock), patch.object(tom.shutil, 'copyfile'),
+                  patch('sys.argv', ['tom.py', '--persist']),
+                  patch.dict('os.environ', {'GITHUB_OUTPUT': str(outputs), 'KL8_CLOSED': ''})):
+                stale = run(self.first)
+                self.assertEqual(stale['sync']['kind'], 'pending')
+                self.assertFalse(new_lock_path.exists())
+                self.assertFalse((ledger/'results/2020002.json').exists())
+
+                fresh = run(self.second, self.first)
+                self.assertEqual(fresh['latest']['issue'], '2020002')
+                self.assertEqual(fresh['sync']['kind'], 'backup')
+                self.assertEqual(fresh['pending']['issue'], '2020003')
+                self.assertEqual(fresh['pending']['target_by'], '2020-10-29T22:30:00+08:00')
+                self.assertFalse(fresh['pending']['late'])
+                self.assertEqual(old_lock_path.read_bytes(), original)
+                output_values = dict(line.split('=', 1) for line in outputs.read_text(encoding='utf-8').splitlines())
+                self.assertEqual(output_values['locked_issue'], '2020003')
+                self.assertEqual(output_values['lock_timing'], 'on_time')
+                settlement = ledger/'results/2020002.json'
+                self.assertEqual(json.loads(settlement.read_bytes())[0]['status'], 'settled')
+
+                locked_bytes, settled_bytes = new_lock_path.read_bytes(), settlement.read_bytes()
+                self.assertEqual(run(self.second, self.first)['pending'], fresh['pending'])
+                self.assertEqual(new_lock_path.read_bytes(), locked_bytes)
+                self.assertEqual(settlement.read_bytes(), settled_bytes)
+
 
 class TomTests(unittest.TestCase):
     def test_kill_sets_are_exact_nested_suffixes(self):
@@ -139,14 +191,17 @@ class TomTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             tom.parse_index('<html></html>')
 
-    def test_next_issue_lock_opens_four_hours_after_previous_draw(self):
+    def test_next_issue_lock_opens_on_draw_night_with_a_one_hour_target(self):
         last = {'issue':'2026315', 'date':'2026-11-25'}
-        early = datetime.fromisoformat('2026-11-26T01:20:00+08:00')
-        locktime = datetime.fromisoformat('2026-11-26T01:32:00+08:00')
+        early = datetime.fromisoformat('2026-11-25T21:29:59+08:00')
+        locktime = datetime.fromisoformat('2026-11-25T21:32:00+08:00')
         self.assertIsNone(tom.next_target(last, early, []))
-        plan = tom.next_target(last, locktime, [])
-        self.assertEqual(plan[0:2], ('2026316', '2026-11-26'))
-        self.assertEqual(plan[3], '2026-11-26T02:30:00+08:00')
+        self.assertEqual(tom.next_target(last, locktime, []), (
+            '2026316', '2026-11-26', '2026-11-26T21:00:00+08:00', '2026-11-25T22:30:00+08:00'))
+        self.assertIsNone(tom.next_target(last, datetime.fromisoformat('2026-11-26T21:00:00+08:00'), []))
+        self.assertEqual(tom.next_target({'issue': '2026355', 'date': '2026-12-31'},
+                                        datetime.fromisoformat('2026-12-31T21:37:00+08:00'), [])[:2],
+                         ('2027001', '2027-01-01'))
 
     def test_holiday_pause_and_post_cutoff(self):
         last = {'issue': '2026260', 'date': '2026-09-30'}
@@ -161,11 +216,12 @@ class TomTests(unittest.TestCase):
     def test_lock_is_stable_and_rejects_rewriting_existing_issue(self):
         last = {'issue':'2026315', 'date':'2026-11-25', 'numbers':list(range(1,21))}
         series = [last]
-        instant = datetime.fromisoformat('2026-11-26T01:32:00+08:00')
+        instant = datetime.fromisoformat('2026-11-25T21:32:00+08:00')
         selector, _, _, _ = tom.replay(series)
         first = tom.new_lock(selector, series, {}, instant, [])
         self.assertEqual(first['issue'], '2026316')
         self.assertFalse(first['late'])
+        self.assertEqual(first['target_by'], '2026-11-25T22:30:00+08:00')
         self.assertTrue(tom.nested_groups_valid(first['predictions']))
         self.assertEqual(len(set(first['groups']['10']) & set(first['predictions']['10'])), 0)
         self.assertIsNone(tom.new_lock(selector, series, {'2026316':first}, instant, []))
@@ -173,6 +229,16 @@ class TomTests(unittest.TestCase):
         changed = dict(first, date='2026-11-27')
         with self.assertRaises(ValueError):
             tom.unseal(changed)
+
+    def test_lock_after_one_hour_is_late_and_stops_before_next_draw_cutoff(self):
+        series = [{'issue': '2026315', 'date': '2026-11-25', 'numbers': list(range(1, 21))}]
+        selector, _, _, _ = tom.replay(series)
+        for local_time, late in (('22:29:59', False), ('22:30:00', True), ('22:35:00', True)):
+            with self.subTest(local_time=local_time):
+                clock = datetime.fromisoformat(f'2026-11-25T{local_time}+08:00')
+                self.assertIs(tom.new_lock(selector, series, {}, clock, [])['late'], late)
+        clock = datetime.fromisoformat('2026-11-26T20:58:00+08:00')
+        self.assertIsNone(tom.new_lock(selector, series, {}, clock, []))
 
     def test_official_settlement_records_actual_overlap_and_revision(self):
         groups = {str(k): sorted(BALLS[-k:]) for k in KILL_SIZES}

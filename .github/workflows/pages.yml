@@ -19,12 +19,12 @@ on:
     - cron: '17 12 * * *'
     # Additional archive checks at low frequency (UTC).
     - cron: '17 0,4,8,11,15,19,22 * * *'
-    # Check at 21:32, 21:37 and 21:42 Beijing (minimum scheduling interval: five minutes).
-    - cron: '32,37,42 13 * * *'
-    # Retries if the official result or the hosted runner is delayed.
-    - cron: '50 13 * * *'
-    - cron: '5,35 14 * * *'
-    # Lock the next issue roughly four hours after the official draw, plus a retry.
+    # 21:32–22:27 Beijing: verify the result and lock the next issue in the same run.
+    # Use off-hour minutes and five-minute spacing (all cron times are UTC).
+    - cron: '32,37,42,47,52,57 13 * * *'
+    - cron: '2,7,12,17,22,27 14 * * *'
+    # 22:35/22:55 late catch-up; 01:32/02:15 also cover post-holiday reopening.
+    - cron: '35,55 14 * * *'
     - cron: '32 17 * * *'
     - cron: '15 18 * * *'
 
@@ -71,10 +71,15 @@ jobs:
           DRAW_SYNC: ${{ steps.build.outputs.sync }}
           LATEST_ISSUE: ${{ steps.build.outputs.latest_issue }}
           DRAW_BEHIND: ${{ steps.build.outputs.draw_behind }}
+          LOCKED_ISSUE: ${{ steps.build.outputs.locked_issue }}
+          LOCK_TIMING: ${{ steps.build.outputs.lock_timing }}
         shell: bash
         run: |
           printf '### 快乐8开奖同步\n\n档案末期：`%s` · 同步状态：`%s`\n' \
             "$LATEST_ISSUE" "$DRAW_SYNC" >> "$GITHUB_STEP_SUMMARY"
+          if [[ -n "$LOCKED_ISSUE" ]]; then
+            printf '\n新锁号：`%s` · 时间：`%s`\n' "$LOCKED_ISSUE" "$LOCK_TIMING" >> "$GITHUB_STEP_SUMMARY"
+          fi
           if [[ "$DRAW_BEHIND" == 'true' || "$DRAW_SYNC" == 'error' || "$DRAW_SYNC" == 'error_device' ]]; then
             echo '::warning::官方开奖档案欠期或来源核验失败；页面发布成功不代表新开奖已同步，请检查同步日志。'
           fi
