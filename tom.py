@@ -61,15 +61,25 @@ def sha(data):
 
 def atomic(path, obj):
     path.parent.mkdir(parents=True, exist_ok=True)
-    with NamedTemporaryFile(dir=path.parent, mode='w', encoding='utf-8', delete=False) as out:
-        out.write(text(obj))
-    tmp = Path(out.name)
-    tmp.chmod(0o644)
-    tmp.replace(path)
+    tmp = None
+    try:
+        with NamedTemporaryFile(dir=path.parent, mode='w', encoding='utf-8', delete=False) as out:
+            tmp = Path(out.name)
+            out.write(text(obj))
+        tmp.chmod(0o644)
+        tmp.replace(path)
+    except BaseException:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
+        raise
 
 
 def parse_issue(issue):
-    if not re.fullmatch(r'20\d{5}', issue) or not 1 <= int(issue[4:]) <= 366:
+    if not re.fullmatch(r'20\d{5}', issue):
+        raise ValueError('无效期号')
+    year = int(issue[:4])
+    days = 366 if year % 4 == 0 and (year % 100 != 0 or year % 400 == 0) else 365
+    if not 1 <= int(issue[4:]) <= days:
         raise ValueError('无效期号')
     return issue
 
@@ -322,7 +332,10 @@ def online(rows, clock, recheck=False, get=fetch, spans=()):
 
 
 def closed_dates():
-    intervals = [('2026-02-14', '2026-02-24'), ('2026-10-01', '2026-10-05')]
+    # No closure dates are built in: official market closures must be configured
+    # from the official announcement via KL8_CLOSED so a guessed date can never
+    # suppress or mis-time a lock.
+    intervals = []
     for x in filter(None, os.environ.get('KL8_CLOSED', '').split(',')):
         a, b = x.strip().split(':')
         intervals.append((a, b))
@@ -566,7 +579,11 @@ def restore(seed, ledger):
         r = json.loads(p.read_text(encoding='utf-8'))
         if p.stem != r['issue']:
             raise ValueError('公告档案文件名与期号不符')
-        rows[p.stem] = draw(r['issue'], r['date'], r['numbers'], r['url'], r['checked_at'], r.get('source'))
+        item = draw(r['issue'], r['date'], r['numbers'], r['url'], r['checked_at'], r.get('source'))
+        old = rows.get(p.stem)
+        if old is not None and (old['date'], old['numbers']) != (item['date'], item['numbers']):
+            raise ValueError(f'增量档案与历史快照冲突：{p.stem}')
+        rows[p.stem] = item
     locks = {}
     lock_days = set()
     for p in sorted((ledger/'locks').glob('*.json')):
