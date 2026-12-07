@@ -65,7 +65,12 @@ jobs:
           else
             python3 -B tom.py --persist
           fi
-          test -s _site/data/state.json
+                  test -s _site/data/state.json
+              - name: Build the ensemble lab group into the site
+              shell: bash
+              run: |
+              python3 -B ensemble.py --persist --output _site
+              test -s _site/data/ensemble.json
       - name: Report draw sync status
         env:
           DRAW_SYNC: ${{ steps.build.outputs.sync }}
