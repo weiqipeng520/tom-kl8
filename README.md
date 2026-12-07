@@ -79,3 +79,9 @@ python3 -m http.server 8080 --directory _site --bind 127.0.0.1
 在浏览器打开 `http://127.0.0.1:8080/`。`python3 -B tom.py --persist` 可联网并写入本地档案，`--no-lock` 可只同步结算。`--recheck` 复核索引覆盖的最近公告，不等于全量重抓。源码包没有预填任何实盘锁号。暂停更新可在 GitHub Actions 停用工作流；需要回滚网页代码时，用新提交还原页面代码并重新运行，不回退锁号和开奖档案。
 
 [GitHub Pages 发布说明](https://docs.github.com/en/pages/getting-started-with-github-pages/creating-a-github-pages-site) · [GitHub Actions 定时任务](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule)
+
+## 组合算法实验组（ensemble.py）
+
+在主系统之外另设一个独立实验组，原有代码（tom.py / model.py）不改动。它把三种打分等权几何平均成一份排序：**马尔可夫链**（一阶转移：上期开出的号与未开出的号，下期再开概率分别估计）、**灰色马尔可夫 GM(1,1)**（对每个号每 10 期的出现次数序列做灰色预测，并按最近残差修正）、**共现贝叶斯**（按上期号码的条件共现概率打分）。三者融合权重事先固定，不事后调参。
+
+实验组单独锁号、单独结算，档案在 `store/ensemble/` 与 `store/ensemble_results/`，规则与主系统相同（开奖日 21:00 前锁定、只增不改、sha256 封印）。网页在主页面之外多出一个「组合算法实验组」分组，由构建流程在生成站点时注入，展示其回测均值与当期锁号。回测口径与主系统一致：逐期只用此前开奖。首轮 2,147 期回放：杀号 10／15／20／25／30 码平均排中 2.50／3.72／4.98／6.23／7.46，预测平均命中 2.51／3.77／5.04／6.30／7.57，与公平基线 2.5／3.75／5／6.25／7.5 基本重合——这是实验组如实公开的成绩，不构成任何跑赢随机的承诺。
